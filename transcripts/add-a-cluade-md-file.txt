@@ -1,0 +1,39 @@
+ ▐▛███▛█   Claude Code v2.1.341
+▝▜██████▀  Sonnet 5.5 · API Usage Billing
+ ▝▝   ▝▝   ~/src/ReservationIngest
+
+
+❯ /clear                                                                        
+
+❯ add a cluade md file where it says to read Notes.md for decisions and Plan.md 
+  for phases.                                                                   
+  for tests use timeprovider and not threads.sleep.                             
+  each phase should be wrapped with build and dotnet test                       
+
+  Listed 1 directory (ctrl+o to expand)
+
+⏺ Write(CLAUDE.md)
+  ⎿  Wrote 13 lines to CLAUDE.md
+      1 # ReservationIngest
+      2 
+      3 - Read `NOTES.md` for design decisions.
+      4 - Read `PLAN.md` for the implementation phases.
+      5 
+      6 ## Testing rules
+      7 
+      8 - In tests, use `TimeProvider` (e.g. `FakeTimeProvider`) for time
+        . Never use `Thread.Sleep`.
+      9 - Do not use threads to wait on time-based behavior; advance the
+     … +5 lines (ctrl+o to expand)
+
+⏺ I created CLAUDE.md at the repo root. It says to:
+
+  - Read NOTES.md for decisions and PLAN.md for phases.
+  - Use TimeProvider (FakeTimeProvider) in tests, and never Thread.Sleep or
+    threads to wait on time.
+  - Finish every phase with a passing dotnet build and dotnet test.
+
+  I didn't touch PLAN.md. If you want the build and test step written into each
+  phase there too, I can add it.
+
+✻ Crunched for 5s · done 4:24 PM
