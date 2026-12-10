@@ -1,0 +1,205 @@
+diff --git a/NOTES.md b/NOTES.md
+index 91f9b86..1e565cb 100644
+--- a/NOTES.md
++++ b/NOTES.md
+@@ -36,6 +36,7 @@
+ - **Throttle placement**: the endpoint handler reads the raw body, extracts `supplierId`, throttles, then parses and validates. No middleware (it would need request buffering for no benefit).
+ - **Schema creation**: at startup with `CREATE TABLE IF NOT EXISTS`, no migrations tool.
+ - **DB path**: from config (`ConnectionStrings:Default`); tests override it.
++- **No `IDbConnectionFactory` interface**: `DbConnectionFactory` is a concrete sealed class, registered and injected directly. Why: it had a single implementation, no test faked it (tests use a real temp SQLite file), and the code is SQLite-specific so a second provider could not sit behind the interface anyway. The factory class stays because it centralises WAL, busy timeout and dispose-on-failure. Rejected: keeping the interface for hypothetical swaps; re-extract it if a real second implementation or fake appears.
+ 
+ ## Where I disagreed with Claude
+ 
+diff --git a/PLAN.md b/PLAN.md
+index dcf9cf8..a8c2fbe 100644
+--- a/PLAN.md
++++ b/PLAN.md
+@@ -46,7 +46,7 @@ Each phase ends with `dotnet build` and `dotnet test` green. Run one phase at a
+ **Covers:** D1 identity, D2 SQLite and Dapper, D19 stats in the DB, D24 transaction mechanics, D26 price storage.
+ 
+ **Files** (`src/ReservationIngest.Api/Data/`):
+-- `IDbConnectionFactory.cs` / `DbConnectionFactory.cs`: connection factory with WAL mode and a busy timeout.
++- `DbConnectionFactory.cs`: connection factory with WAL mode and a busy timeout.
+ - `SchemaInitializer.cs`:
+   - `Reservations`: primary key `(SupplierId, ReservationId)`; price as integer thousandths; timestamps as UTC text.
+   - `SupplierStats`: one row per supplier, a column per counter.
+diff --git a/src/ReservationIngest.Api/Data/DbConnectionFactory.cs b/src/ReservationIngest.Api/Data/DbConnectionFactory.cs
+index 2cc77c6..e40199e 100644
+--- a/src/ReservationIngest.Api/Data/DbConnectionFactory.cs
++++ b/src/ReservationIngest.Api/Data/DbConnectionFactory.cs
+@@ -3,7 +3,7 @@ using Microsoft.Data.Sqlite;
+ 
+ namespace ReservationIngest.Api.Data;
+ 
+-public sealed class DbConnectionFactory : IDbConnectionFactory
++public sealed class DbConnectionFactory
+ {
+     private const int BusyTimeoutMs = 5000;
+     private readonly string _connectionString;
+diff --git a/src/ReservationIngest.Api/Data/IDbConnectionFactory.cs b/src/ReservationIngest.Api/Data/IDbConnectionFactory.cs
+deleted file mode 100644
+index 72edab8..0000000
+--- a/src/ReservationIngest.Api/Data/IDbConnectionFactory.cs
++++ /dev/null
+@@ -1,9 +0,0 @@
+-using System.Data.Common;
+-
+-namespace ReservationIngest.Api.Data;
+-
+-public interface IDbConnectionFactory
+-{
+-    /// <summary>Opens a new connection (WAL mode, busy timeout applied). Caller disposes.</summary>
+-    Task<DbConnection> OpenAsync(CancellationToken ct = default);
+-}
+diff --git a/src/ReservationIngest.Api/Data/SchemaInitializer.cs b/src/ReservationIngest.Api/Data/SchemaInitializer.cs
+index 7bf6c45..f841bbb 100644
+--- a/src/ReservationIngest.Api/Data/SchemaInitializer.cs
++++ b/src/ReservationIngest.Api/Data/SchemaInitializer.cs
+@@ -28,9 +28,9 @@ public sealed class SchemaInitializer
+         ) WITHOUT ROWID;
+         """;
+ 
+-    private readonly IDbConnectionFactory _connections;
++    private readonly DbConnectionFactory _connections;
+ 
+-    public SchemaInitializer(IDbConnectionFactory connections) => _connections = connections;
++    public SchemaInitializer(DbConnectionFactory connections) => _connections = connections;
+ 
+     public async Task InitializeAsync(CancellationToken ct = default)
+     {
+diff --git a/src/ReservationIngest.Api/Endpoints/ReservationEndpoints.cs b/src/ReservationIngest.Api/Endpoints/ReservationEndpoints.cs
+index 6e34630..ae86397 100644
+--- a/src/ReservationIngest.Api/Endpoints/ReservationEndpoints.cs
++++ b/src/ReservationIngest.Api/Endpoints/ReservationEndpoints.cs
+@@ -23,7 +23,7 @@ public static class ReservationEndpoints
+         HttpRequest http,
+         SupplierRateLimiter limiter,
+         IngestService service,
+-        IDbConnectionFactory connections,
++        DbConnectionFactory connections,
+         StatsRepository stats,
+         CancellationToken ct)
+     {
+@@ -68,7 +68,7 @@ public static class ReservationEndpoints
+     }
+ 
+     private static async Task<IResult> StatsAsync(
+-        string supplierId, IDbConnectionFactory connections, StatsRepository stats, CancellationToken ct)
++        string supplierId, DbConnectionFactory connections, StatsRepository stats, CancellationToken ct)
+     {
+         if (string.IsNullOrWhiteSpace(supplierId))
+             return ValidationProblem(new[] { "'supplierId' is required." });
+@@ -83,7 +83,7 @@ public static class ReservationEndpoints
+     }
+ 
+     private static async Task IncrementAsync(
+-        IDbConnectionFactory connections, StatsRepository stats, string supplierId, StatsCounter counter, CancellationToken ct)
++        DbConnectionFactory connections, StatsRepository stats, string supplierId, StatsCounter counter, CancellationToken ct)
+     {
+         await using var conn = await connections.OpenAsync(ct);
+         await stats.IncrementAsync(conn, null, supplierId, counter, ct);
+diff --git a/src/ReservationIngest.Api/Program.cs b/src/ReservationIngest.Api/Program.cs
+index f3e5483..55ddb96 100644
+--- a/src/ReservationIngest.Api/Program.cs
++++ b/src/ReservationIngest.Api/Program.cs
+@@ -11,7 +11,7 @@ var builder = WebApplication.CreateBuilder(args);
+ 
+ builder.Services.AddSingleton<TimeProvider>(TimeProvider.System);
+ // Resolved lazily so test overrides of ConnectionStrings:Default are honoured.
+-builder.Services.AddSingleton<IDbConnectionFactory>(sp => new DbConnectionFactory(
++builder.Services.AddSingleton(sp => new DbConnectionFactory(
+     sp.GetRequiredService<IConfiguration>().GetConnectionString("Default") ?? "Data Source=reservations.db"));
+ builder.Services.AddSingleton<SchemaInitializer>();
+ builder.Services.AddSingleton<ReservationRepository>();
+diff --git a/src/ReservationIngest.Api/Services/IngestService.cs b/src/ReservationIngest.Api/Services/IngestService.cs
+index 5ed057c..f1f35dd 100644
+--- a/src/ReservationIngest.Api/Services/IngestService.cs
++++ b/src/ReservationIngest.Api/Services/IngestService.cs
+@@ -11,11 +11,11 @@ namespace ReservationIngest.Api.Services;
+ /// </summary>
+ public sealed class IngestService
+ {
+-    private readonly IDbConnectionFactory _connections;
++    private readonly DbConnectionFactory _connections;
+     private readonly ReservationRepository _reservations;
+     private readonly StatsRepository _stats;
+ 
+-    public IngestService(IDbConnectionFactory connections, ReservationRepository reservations, StatsRepository stats)
++    public IngestService(DbConnectionFactory connections, ReservationRepository reservations, StatsRepository stats)
+     {
+         _connections = connections;
+         _reservations = reservations;
+diff --git a/tests/ReservationIngest.Tests/Data/DataLayerTests.cs b/tests/ReservationIngest.Tests/Data/DataLayerTests.cs
+index d453854..1704527 100644
+--- a/tests/ReservationIngest.Tests/Data/DataLayerTests.cs
++++ b/tests/ReservationIngest.Tests/Data/DataLayerTests.cs
+@@ -7,14 +7,14 @@ namespace ReservationIngest.Tests.Data;
+ public sealed class DataLayerTests : IDisposable
+ {
+     private readonly TestApiFactory _factory = new();
+-    private readonly IDbConnectionFactory _connections;
++    private readonly DbConnectionFactory _connections;
+     private readonly ReservationRepository _reservations = new();
+     private readonly StatsRepository _stats = new();
+ 
+     public DataLayerTests()
+     {
+         _factory.CreateClient(); // boots host, which creates the schema
+-        _connections = _factory.Services.GetRequiredService<IDbConnectionFactory>();
++        _connections = _factory.Services.GetRequiredService<DbConnectionFactory>();
+     }
+ 
+     public void Dispose() => _factory.Dispose();
+diff --git a/tests/ReservationIngest.Tests/Http/ReservationEndpointTests.cs b/tests/ReservationIngest.Tests/Http/ReservationEndpointTests.cs
+index 34c010c..ebfaf75 100644
+--- a/tests/ReservationIngest.Tests/Http/ReservationEndpointTests.cs
++++ b/tests/ReservationIngest.Tests/Http/ReservationEndpointTests.cs
+@@ -32,7 +32,7 @@ public sealed class ReservationEndpointTests : IDisposable
+ 
+     private async Task<long> RowCountAsync(IServiceProvider? sp = null)
+     {
+-        var f = (sp ?? _factory.Services).GetRequiredService<IDbConnectionFactory>();
++        var f = (sp ?? _factory.Services).GetRequiredService<DbConnectionFactory>();
+         await using DbConnection c = await f.OpenAsync();
+         await using var cmd = c.CreateCommand();
+         cmd.CommandText = "SELECT COUNT(*) FROM Reservations";
+@@ -80,7 +80,7 @@ public sealed class ReservationEndpointTests : IDisposable
+         Assert.Equal("stale", j.GetProperty("status").GetString());
+         Assert.Equal(DateTimeOffset.Parse("2026-07-01T10:10:00Z"), j.GetProperty("storedUpdatedAtUtc").GetDateTimeOffset());
+ 
+-        var f = _factory.Services.GetRequiredService<IDbConnectionFactory>();
++        var f = _factory.Services.GetRequiredService<DbConnectionFactory>();
+         await using var c = await f.OpenAsync();
+         var row = await new ReservationRepository().GetAsync(c, null, "supplier-1", "res-1");
+         Assert.Equal(450_000, row!.PriceThousandths);
+@@ -94,7 +94,7 @@ public sealed class ReservationEndpointTests : IDisposable
+         Assert.Equal(HttpStatusCode.Conflict, r.StatusCode);
+         Assert.Equal("conflict", (await JsonAsync(r)).GetProperty("status").GetString());
+ 
+-        var f = _factory.Services.GetRequiredService<IDbConnectionFactory>();
++        var f = _factory.Services.GetRequiredService<DbConnectionFactory>();
+         await using var c = await f.OpenAsync();
+         Assert.Equal(400_000, (await new ReservationRepository().GetAsync(c, null, "supplier-1", "res-1"))!.PriceThousandths);
+     }
+diff --git a/tests/ReservationIngest.Tests/Services/IngestServiceTests.cs b/tests/ReservationIngest.Tests/Services/IngestServiceTests.cs
+index d4217a2..1dd68a2 100644
+--- a/tests/ReservationIngest.Tests/Services/IngestServiceTests.cs
++++ b/tests/ReservationIngest.Tests/Services/IngestServiceTests.cs
+@@ -10,7 +10,7 @@ namespace ReservationIngest.Tests.Services;
+ public sealed class IngestServiceTests : IDisposable
+ {
+     private readonly TestApiFactory _factory = new();
+-    private readonly IDbConnectionFactory _connections;
++    private readonly DbConnectionFactory _connections;
+     private readonly ReservationRepository _reservations = new();
+     private readonly StatsRepository _stats = new();
+     private readonly IngestService _service;
+@@ -18,7 +18,7 @@ public sealed class IngestServiceTests : IDisposable
+     public IngestServiceTests()
+     {
+         _factory.CreateClient(); // boots host, which creates the schema
+-        _connections = _factory.Services.GetRequiredService<IDbConnectionFactory>();
++        _connections = _factory.Services.GetRequiredService<DbConnectionFactory>();
+         _service = new IngestService(_connections, _reservations, _stats);
+     }
+ 

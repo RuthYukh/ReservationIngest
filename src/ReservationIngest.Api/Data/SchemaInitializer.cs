@@ -28,9 +28,9 @@ public sealed class SchemaInitializer
         ) WITHOUT ROWID;
         """;
 
-    private readonly IDbConnectionFactory _connections;
+    private readonly DbConnectionFactory _connections;
 
-    public SchemaInitializer(IDbConnectionFactory connections) => _connections = connections;
+    public SchemaInitializer(DbConnectionFactory connections) => _connections = connections;
 
     public async Task InitializeAsync(CancellationToken ct = default)
     {

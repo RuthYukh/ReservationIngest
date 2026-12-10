@@ -7,14 +7,14 @@ namespace ReservationIngest.Tests.Data;
 public sealed class DataLayerTests : IDisposable
 {
     private readonly TestApiFactory _factory = new();
-    private readonly IDbConnectionFactory _connections;
+    private readonly DbConnectionFactory _connections;
     private readonly ReservationRepository _reservations = new();
     private readonly StatsRepository _stats = new();
 
     public DataLayerTests()
     {
         _factory.CreateClient(); // boots host, which creates the schema
-        _connections = _factory.Services.GetRequiredService<IDbConnectionFactory>();
+        _connections = _factory.Services.GetRequiredService<DbConnectionFactory>();
     }
 
     public void Dispose() => _factory.Dispose();

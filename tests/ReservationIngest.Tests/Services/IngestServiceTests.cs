@@ -10,7 +10,7 @@ namespace ReservationIngest.Tests.Services;
 public sealed class IngestServiceTests : IDisposable
 {
     private readonly TestApiFactory _factory = new();
-    private readonly IDbConnectionFactory _connections;
+    private readonly DbConnectionFactory _connections;
     private readonly ReservationRepository _reservations = new();
     private readonly StatsRepository _stats = new();
     private readonly IngestService _service;
@@ -18,7 +18,7 @@ public sealed class IngestServiceTests : IDisposable
     public IngestServiceTests()
     {
         _factory.CreateClient(); // boots host, which creates the schema
-        _connections = _factory.Services.GetRequiredService<IDbConnectionFactory>();
+        _connections = _factory.Services.GetRequiredService<DbConnectionFactory>();
         _service = new IngestService(_connections, _reservations, _stats);
     }
 

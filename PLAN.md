@@ -46,7 +46,7 @@ Each phase ends with `dotnet build` and `dotnet test` green. Run one phase at a 
 **Covers:** D1 identity, D2 SQLite and Dapper, D19 stats in the DB, D24 transaction mechanics, D26 price storage.
 
 **Files** (`src/ReservationIngest.Api/Data/`):
-- `IDbConnectionFactory.cs` / `DbConnectionFactory.cs`: connection factory with WAL mode and a busy timeout.
+- `DbConnectionFactory.cs`: connection factory with WAL mode and a busy timeout.
 - `SchemaInitializer.cs`:
   - `Reservations`: primary key `(SupplierId, ReservationId)`; price as integer thousandths; timestamps as UTC text.
   - `SupplierStats`: one row per supplier, a column per counter.

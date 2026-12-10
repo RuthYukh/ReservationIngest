@@ -36,6 +36,7 @@
 - **Throttle placement**: the endpoint handler reads the raw body, extracts `supplierId`, throttles, then parses and validates. No middleware (it would need request buffering for no benefit).
 - **Schema creation**: at startup with `CREATE TABLE IF NOT EXISTS`, no migrations tool.
 - **DB path**: from config (`ConnectionStrings:Default`); tests override it.
+- **No `IDbConnectionFactory` interface**: `DbConnectionFactory` is a concrete sealed class, registered and injected directly. Why: it had a single implementation, no test faked it (tests use a real temp SQLite file), and the code is SQLite-specific so a second provider could not sit behind the interface anyway. The factory class stays because it centralises WAL, busy timeout and dispose-on-failure. Rejected: keeping the interface for hypothetical swaps; re-extract it if a real second implementation or fake appears.
 
 ## Where I disagreed with Claude
 

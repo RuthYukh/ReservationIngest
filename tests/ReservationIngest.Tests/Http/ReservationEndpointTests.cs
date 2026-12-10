@@ -32,7 +32,7 @@ public sealed class ReservationEndpointTests : IDisposable
 
     private async Task<long> RowCountAsync(IServiceProvider? sp = null)
     {
-        var f = (sp ?? _factory.Services).GetRequiredService<IDbConnectionFactory>();
+        var f = (sp ?? _factory.Services).GetRequiredService<DbConnectionFactory>();
         await using DbConnection c = await f.OpenAsync();
         await using var cmd = c.CreateCommand();
         cmd.CommandText = "SELECT COUNT(*) FROM Reservations";
@@ -80,7 +80,7 @@ public sealed class ReservationEndpointTests : IDisposable
         Assert.Equal("stale", j.GetProperty("status").GetString());
         Assert.Equal(DateTimeOffset.Parse("2026-07-01T10:10:00Z"), j.GetProperty("storedUpdatedAtUtc").GetDateTimeOffset());
 
-        var f = _factory.Services.GetRequiredService<IDbConnectionFactory>();
+        var f = _factory.Services.GetRequiredService<DbConnectionFactory>();
         await using var c = await f.OpenAsync();
         var row = await new ReservationRepository().GetAsync(c, null, "supplier-1", "res-1");
         Assert.Equal(450_000, row!.PriceThousandths);
@@ -94,7 +94,7 @@ public sealed class ReservationEndpointTests : IDisposable
         Assert.Equal(HttpStatusCode.Conflict, r.StatusCode);
         Assert.Equal("conflict", (await JsonAsync(r)).GetProperty("status").GetString());
 
-        var f = _factory.Services.GetRequiredService<IDbConnectionFactory>();
+        var f = _factory.Services.GetRequiredService<DbConnectionFactory>();
         await using var c = await f.OpenAsync();
         Assert.Equal(400_000, (await new ReservationRepository().GetAsync(c, null, "supplier-1", "res-1"))!.PriceThousandths);
     }

@@ -23,7 +23,7 @@ public static class ReservationEndpoints
         HttpRequest http,
         SupplierRateLimiter limiter,
         IngestService service,
-        IDbConnectionFactory connections,
+        DbConnectionFactory connections,
         StatsRepository stats,
         CancellationToken ct)
     {
@@ -68,7 +68,7 @@ public static class ReservationEndpoints
     }
 
     private static async Task<IResult> StatsAsync(
-        string supplierId, IDbConnectionFactory connections, StatsRepository stats, CancellationToken ct)
+        string supplierId, DbConnectionFactory connections, StatsRepository stats, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(supplierId))
             return ValidationProblem(new[] { "'supplierId' is required." });
@@ -83,7 +83,7 @@ public static class ReservationEndpoints
     }
 
     private static async Task IncrementAsync(
-        IDbConnectionFactory connections, StatsRepository stats, string supplierId, StatsCounter counter, CancellationToken ct)
+        DbConnectionFactory connections, StatsRepository stats, string supplierId, StatsCounter counter, CancellationToken ct)
     {
         await using var conn = await connections.OpenAsync(ct);
         await stats.IncrementAsync(conn, null, supplierId, counter, ct);

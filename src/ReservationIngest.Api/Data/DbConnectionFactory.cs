@@ -3,7 +3,7 @@ using Microsoft.Data.Sqlite;
 
 namespace ReservationIngest.Api.Data;
 
-public sealed class DbConnectionFactory : IDbConnectionFactory
+public sealed class DbConnectionFactory
 {
     private const int BusyTimeoutMs = 5000;
     private readonly string _connectionString;

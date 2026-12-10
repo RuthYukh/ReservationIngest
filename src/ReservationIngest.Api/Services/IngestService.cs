@@ -11,11 +11,11 @@ namespace ReservationIngest.Api.Services;
 /// </summary>
 public sealed class IngestService
 {
-    private readonly IDbConnectionFactory _connections;
+    private readonly DbConnectionFactory _connections;
     private readonly ReservationRepository _reservations;
     private readonly StatsRepository _stats;
 
-    public IngestService(IDbConnectionFactory connections, ReservationRepository reservations, StatsRepository stats)
+    public IngestService(DbConnectionFactory connections, ReservationRepository reservations, StatsRepository stats)
     {
         _connections = connections;
         _reservations = reservations;

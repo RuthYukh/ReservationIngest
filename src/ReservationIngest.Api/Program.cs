@@ -11,7 +11,7 @@ var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.AddSingleton<TimeProvider>(TimeProvider.System);
 // Resolved lazily so test overrides of ConnectionStrings:Default are honoured.
-builder.Services.AddSingleton<IDbConnectionFactory>(sp => new DbConnectionFactory(
+builder.Services.AddSingleton(sp => new DbConnectionFactory(
     sp.GetRequiredService<IConfiguration>().GetConnectionString("Default") ?? "Data Source=reservations.db"));
 builder.Services.AddSingleton<SchemaInitializer>();
 builder.Services.AddSingleton<ReservationRepository>();
