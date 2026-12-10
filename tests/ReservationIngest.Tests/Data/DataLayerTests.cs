@@ -1,3 +1,4 @@
+using Dapper;
 using Microsoft.Extensions.DependencyInjection;
 using ReservationIngest.Api.Data;
 using ReservationIngest.Tests.Infrastructure;
@@ -30,32 +31,32 @@ public sealed class DataLayerTests : IDisposable
     public async Task Identity_SameReservationIdUnderTwoSuppliers_GivesTwoRows()
     {
         await using var conn = await _connections.OpenAsync();
-        Assert.True(await _reservations.TryInsertAsync(conn, null, Sample("A", "r1", 100_000)));
-        Assert.True(await _reservations.TryInsertAsync(conn, null, Sample("B", "r1", 200_000)));
+        Assert.True(await _reservations.TryInsertAsync(conn, Sample("A", "r1", 100_000)));
+        Assert.True(await _reservations.TryInsertAsync(conn, Sample("B", "r1", 200_000)));
 
         Assert.Equal(2, await _reservations.CountAsync(conn));
-        Assert.Equal(100_000, (await _reservations.GetAsync(conn, null, "A", "r1"))!.PriceThousandths);
-        Assert.Equal(200_000, (await _reservations.GetAsync(conn, null, "B", "r1"))!.PriceThousandths);
+        Assert.Equal(100_000, (await _reservations.GetAsync(conn, "A", "r1"))!.PriceThousandths);
+        Assert.Equal(200_000, (await _reservations.GetAsync(conn, "B", "r1"))!.PriceThousandths);
     }
 
     [Fact]
     public async Task Insert_DuplicateKey_DoesNothingAndReturnsFalse()
     {
         await using var conn = await _connections.OpenAsync();
-        Assert.True(await _reservations.TryInsertAsync(conn, null, Sample("A", "r1", 100_000)));
-        Assert.False(await _reservations.TryInsertAsync(conn, null, Sample("A", "r1", 999_000)));
+        Assert.True(await _reservations.TryInsertAsync(conn, Sample("A", "r1", 100_000)));
+        Assert.False(await _reservations.TryInsertAsync(conn, Sample("A", "r1", 999_000)));
 
         Assert.Equal(1, await _reservations.CountAsync(conn));
-        Assert.Equal(100_000, (await _reservations.GetAsync(conn, null, "A", "r1"))!.PriceThousandths);
+        Assert.Equal(100_000, (await _reservations.GetAsync(conn, "A", "r1"))!.PriceThousandths);
     }
 
     [Fact]
     public async Task Ids_AreCaseSensitiveAndUntrimmed()
     {
         await using var conn = await _connections.OpenAsync();
-        await _reservations.TryInsertAsync(conn, null, Sample("A", "r1"));
-        await _reservations.TryInsertAsync(conn, null, Sample("A", "R1"));
-        await _reservations.TryInsertAsync(conn, null, Sample("A", "r1 "));
+        await _reservations.TryInsertAsync(conn, Sample("A", "r1"));
+        await _reservations.TryInsertAsync(conn, Sample("A", "R1"));
+        await _reservations.TryInsertAsync(conn, Sample("A", "r1 "));
         Assert.Equal(3, await _reservations.CountAsync(conn));
     }
 
@@ -64,19 +65,19 @@ public sealed class DataLayerTests : IDisposable
     {
         await using var conn = await _connections.OpenAsync();
         var original = Sample("A", "r1");
-        await _reservations.TryInsertAsync(conn, null, original);
+        await _reservations.TryInsertAsync(conn, original);
 
         var changed = original with { RoomId = "room-2", PriceThousandths = 1_234, UpdatedAtUtc = original.UpdatedAtUtc.AddMinutes(10) };
-        await _reservations.UpdateAsync(conn, null, changed);
+        await _reservations.UpdateAsync(conn, changed);
 
-        Assert.Equal(changed, await _reservations.GetAsync(conn, null, "A", "r1"));
+        Assert.Equal(changed, await _reservations.GetAsync(conn, "A", "r1"));
     }
 
     [Fact]
     public async Task Get_Missing_ReturnsNull()
     {
         await using var conn = await _connections.OpenAsync();
-        Assert.Null(await _reservations.GetAsync(conn, null, "A", "nope"));
+        Assert.Null(await _reservations.GetAsync(conn, "A", "nope"));
     }
 
     [Fact]
@@ -94,15 +95,15 @@ public sealed class DataLayerTests : IDisposable
     public async Task Counter_FirstIncrementCreatesRow_ThenAccumulates()
     {
         await using var conn = await _connections.OpenAsync();
-        var before = await _stats.GetAsync(conn, null, "A");
+        var before = await _stats.GetAsync(conn, "A");
         Assert.Equal(new SupplierStatsRow("A", 0, 0, 0, 0, 0, 0, 0), before);
 
-        await _stats.IncrementAsync(conn, null, "A", StatsCounter.Created);
-        await _stats.IncrementAsync(conn, null, "A", StatsCounter.Throttled);
-        await _stats.IncrementAsync(conn, null, "A", StatsCounter.Throttled);
+        await _stats.IncrementAsync(conn, "A", StatsCounter.Created);
+        await _stats.IncrementAsync(conn, "A", StatsCounter.Throttled);
+        await _stats.IncrementAsync(conn, "A", StatsCounter.Throttled);
 
-        Assert.Equal(new SupplierStatsRow("A", 1, 0, 0, 0, 0, 0, 2), await _stats.GetAsync(conn, null, "A"));
-        Assert.Equal(0, (await _stats.GetAsync(conn, null, "B")).Created);
+        Assert.Equal(new SupplierStatsRow("A", 1, 0, 0, 0, 0, 0, 2), await _stats.GetAsync(conn, "A"));
+        Assert.Equal(0, (await _stats.GetAsync(conn, "B")).Created);
     }
 
     [Theory]
@@ -116,8 +117,8 @@ public sealed class DataLayerTests : IDisposable
     public async Task Counter_EachCounterMapsToItsOwnColumn(StatsCounter counter)
     {
         await using var conn = await _connections.OpenAsync();
-        await _stats.IncrementAsync(conn, null, "A", counter);
-        var row = await _stats.GetAsync(conn, null, "A");
+        await _stats.IncrementAsync(conn, "A", counter);
+        var row = await _stats.GetAsync(conn, "A");
         var values = new[] { row.Created, row.Updated, row.Unchanged, row.Stale, row.Conflict, row.Invalid, row.Throttled };
         Assert.Equal(1, values.Sum());
         Assert.Equal(1, values[(int)counter]);
@@ -127,14 +128,13 @@ public sealed class DataLayerTests : IDisposable
     public async Task Transaction_Rollback_UndoesReservationAndCounter()
     {
         await using var conn = await _connections.OpenAsync();
-        await using (var tx = await conn.BeginTransactionAsync())
-        {
-            await _reservations.TryInsertAsync(conn, tx, Sample("A", "r1"));
-            await _stats.IncrementAsync(conn, tx, "A", StatsCounter.Created);
-            await tx.RollbackAsync();
-        }
+        // Same mechanism as IngestService: a connection-scoped transaction started with raw SQL.
+        await conn.ExecuteAsync("BEGIN IMMEDIATE;");
+        await _reservations.TryInsertAsync(conn, Sample("A", "r1"));
+        await _stats.IncrementAsync(conn, "A", StatsCounter.Created);
+        await conn.ExecuteAsync("ROLLBACK;");
         Assert.Equal(0, await _reservations.CountAsync(conn));
-        Assert.Equal(0, (await _stats.GetAsync(conn, null, "A")).Created);
+        Assert.Equal(0, (await _stats.GetAsync(conn, "A")).Created);
     }
 
     [Fact]

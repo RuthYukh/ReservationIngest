@@ -82,7 +82,7 @@ public sealed class ReservationEndpointTests : IDisposable
 
         var f = _factory.Services.GetRequiredService<DbConnectionFactory>();
         await using var c = await f.OpenAsync();
-        var row = await new ReservationRepository().GetAsync(c, null, "supplier-1", "res-1");
+        var row = await new ReservationRepository().GetAsync(c, "supplier-1", "res-1");
         Assert.Equal(450_000, row!.PriceThousandths);
     }
 
@@ -96,7 +96,7 @@ public sealed class ReservationEndpointTests : IDisposable
 
         var f = _factory.Services.GetRequiredService<DbConnectionFactory>();
         await using var c = await f.OpenAsync();
-        Assert.Equal(400_000, (await new ReservationRepository().GetAsync(c, null, "supplier-1", "res-1"))!.PriceThousandths);
+        Assert.Equal(400_000, (await new ReservationRepository().GetAsync(c, "supplier-1", "res-1"))!.PriceThousandths);
     }
 
     [Fact]
@@ -224,7 +224,7 @@ public sealed class ReservationEndpointTests : IDisposable
 
     private sealed class FailingStatsRepository : StatsRepository
     {
-        public override Task IncrementAsync(DbConnection conn, DbTransaction? tx, string supplierId, StatsCounter counter, CancellationToken ct = default) =>
+        public override Task IncrementAsync(DbConnection conn, string supplierId, StatsCounter counter, CancellationToken ct = default) =>
             throw new InvalidOperationException("secret internal detail");
     }
 

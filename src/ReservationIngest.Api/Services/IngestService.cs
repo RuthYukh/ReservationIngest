@@ -48,13 +48,13 @@ public sealed class IngestService
         IngestStatus status;
         var storedUpdatedAt = incoming.UpdatedAtUtc;
 
-        if (await _reservations.TryInsertAsync(conn, null, incoming, ct))
+        if (await _reservations.TryInsertAsync(conn, incoming, ct))
         {
             status = IngestStatus.Created;
         }
         else
         {
-            var stored = await _reservations.GetAsync(conn, null, incoming.SupplierId, incoming.ReservationId, ct)
+            var stored = await _reservations.GetAsync(conn, incoming.SupplierId, incoming.ReservationId, ct)
                 ?? throw new InvalidOperationException("Reservation vanished inside the write transaction.");
             storedUpdatedAt = stored.UpdatedAtUtc;
 
@@ -69,13 +69,13 @@ public sealed class IngestService
             else
             {
                 // Newer timestamp: always written, even if only the timestamp changed (D23).
-                await _reservations.UpdateAsync(conn, null, incoming, ct);
+                await _reservations.UpdateAsync(conn, incoming, ct);
                 storedUpdatedAt = incoming.UpdatedAtUtc;
                 status = IngestStatus.Updated;
             }
         }
 
-        await _stats.IncrementAsync(conn, null, incoming.SupplierId, ToCounter(status), ct);
+        await _stats.IncrementAsync(conn, incoming.SupplierId, ToCounter(status), ct);
         return new IngestOutcome(status, incoming.ReservationId, storedUpdatedAt);
     }
 

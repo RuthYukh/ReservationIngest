@@ -74,7 +74,7 @@ public static class ReservationEndpoints
             return ValidationProblem(new[] { "'supplierId' is required." });
 
         await using DbConnection conn = await connections.OpenAsync(ct);
-        var row = await stats.GetAsync(conn, null, supplierId, ct);
+        var row = await stats.GetAsync(conn, supplierId, ct);
         return Results.Ok(new StatsResponse(
             row.SupplierId,
             row.Created + row.Updated,
@@ -86,7 +86,7 @@ public static class ReservationEndpoints
         DbConnectionFactory connections, StatsRepository stats, string supplierId, StatsCounter counter, CancellationToken ct)
     {
         await using var conn = await connections.OpenAsync(ct);
-        await stats.IncrementAsync(conn, null, supplierId, counter, ct);
+        await stats.IncrementAsync(conn, supplierId, counter, ct);
     }
 
     private static IResult Problem(int status, string title, string detail) =>

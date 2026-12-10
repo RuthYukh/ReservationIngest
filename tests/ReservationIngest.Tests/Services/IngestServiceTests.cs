@@ -40,13 +40,13 @@ public sealed class IngestServiceTests : IDisposable
     private async Task<SupplierStatsRow> StatsAsync()
     {
         await using var c = await _connections.OpenAsync();
-        return await _stats.GetAsync(c, null, "s1");
+        return await _stats.GetAsync(c, "s1");
     }
 
     private async Task<StoredReservation?> RowAsync(string reservation = "res-1")
     {
         await using var c = await _connections.OpenAsync();
-        return await _reservations.GetAsync(c, null, "s1", reservation);
+        return await _reservations.GetAsync(c, "s1", reservation);
     }
 
     [Fact]
@@ -141,7 +141,7 @@ public sealed class IngestServiceTests : IDisposable
 
     private sealed class FailingStatsRepository : StatsRepository
     {
-        public override Task IncrementAsync(DbConnection conn, DbTransaction? tx, string supplierId, StatsCounter counter, CancellationToken ct = default) =>
+        public override Task IncrementAsync(DbConnection conn, string supplierId, StatsCounter counter, CancellationToken ct = default) =>
             throw new InvalidOperationException("injected fault");
     }
 
@@ -170,7 +170,7 @@ public sealed class IngestServiceTests : IDisposable
 
         await using var c = await _connections.OpenAsync();
         Assert.Equal(1, await _reservations.CountAsync(c));
-        var stats = await _stats.GetAsync(c, null, "s1");
+        var stats = await _stats.GetAsync(c, "s1");
         Assert.Equal(1, stats.Created);
         Assert.Equal(n - 1, stats.Unchanged);
     }

@@ -11,7 +11,7 @@ public sealed record SupplierStatsRow(
 public class StatsRepository
 {
     /// <summary>Adds 1 to the counter, creating the supplier's row on first use.</summary>
-    public virtual async Task IncrementAsync(DbConnection conn, DbTransaction? tx, string supplierId, StatsCounter counter, CancellationToken ct = default)
+    public virtual async Task IncrementAsync(DbConnection conn, string supplierId, StatsCounter counter, CancellationToken ct = default)
     {
         // Column name comes from a closed enum switch, never from input.
         var column = counter switch
@@ -29,17 +29,17 @@ public class StatsRepository
             INSERT INTO SupplierStats (SupplierId, {column}) VALUES (@supplierId, 1)
             ON CONFLICT (SupplierId) DO UPDATE SET {column} = {column} + 1;
             """;
-        await conn.ExecuteAsync(new CommandDefinition(sql, new { supplierId }, tx, cancellationToken: ct));
+        await conn.ExecuteAsync(new CommandDefinition(sql, new { supplierId }, cancellationToken: ct));
     }
 
     /// <summary>Returns all-zero stats for a supplier with no row.</summary>
-    public async Task<SupplierStatsRow> GetAsync(DbConnection conn, DbTransaction? tx, string supplierId, CancellationToken ct = default)
+    public async Task<SupplierStatsRow> GetAsync(DbConnection conn, string supplierId, CancellationToken ct = default)
     {
         const string sql = """
             SELECT SupplierId, Created, Updated, Unchanged, Stale, Conflict, Invalid, Throttled
             FROM SupplierStats WHERE SupplierId = @supplierId;
             """;
-        var row = await conn.QuerySingleOrDefaultAsync<SupplierStatsRow>(new CommandDefinition(sql, new { supplierId }, tx, cancellationToken: ct));
+        var row = await conn.QuerySingleOrDefaultAsync<SupplierStatsRow>(new CommandDefinition(sql, new { supplierId }, cancellationToken: ct));
         return row ?? new SupplierStatsRow(supplierId, 0, 0, 0, 0, 0, 0, 0);
     }
 }

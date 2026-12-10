@@ -37,14 +37,7 @@
 - **Schema creation**: at startup with `CREATE TABLE IF NOT EXISTS`, no migrations tool.
 - **DB path**: from config (`ConnectionStrings:Default`); tests override it.
 - **No `IDbConnectionFactory` interface**: `DbConnectionFactory` is a concrete sealed class, registered and injected directly. Why: it had a single implementation, no test faked it (tests use a real temp SQLite file), and the code is SQLite-specific so a second provider could not sit behind the interface anyway. The factory class stays because it centralises WAL, busy timeout and dispose-on-failure. Rejected: keeping the interface for hypothetical swaps; re-extract it if a real second implementation or fake appears.
-
-## Where I disagreed with Claude
-
-- **`now < checkIn` validation**: Claude leaned towards applying it on create only (option B) and asked which the user wanted. User chose to drop the `now` check entirely (option C): a past check-in is valid. Why: updates, corrections and backfills for reservations already in progress or finished must be accepted.
-- **Stats for unknown supplier**: Claude recommended `200` with zeros and no input check (option A). User chose `200` with zeros plus `400` for a blank supplierId (option C). Why: blank ids are still invalid input.
-- **Claude was wrong: single atomic upsert**: Claude claimed a single `INSERT ... ON CONFLICT DO UPDATE ... WHERE` plus `changes()` could report created/updated/unchanged/stale/conflict. User questioned it, and it can't. Replaced by the "Ingest transaction" decision.
-- **Claude's miscounts and repeats**: Claude said there were 4 ingest outcomes (really 5, plus throttled and invalid as rejections), left "same details" unspecified about `updatedAtUtc`, and asked the rate limiter concurrency question that the in-memory-with-lock decision had already answered. All corrected in the decisions above.
-- **Process**: the user also split Claude's combined rate-limit option (state location plus whether rejected requests count) into two separate decisions.
+- **No `DbTransaction` parameter on repositories**: repository methods take only the connection. The ingest transaction is a connection-scoped `BEGIN IMMEDIATE` ... `COMMIT`/`ROLLBACK` issued in `IngestService`, so every call on that connection is already inside it. Why: the parameter was always `null` in production code, and `BEGIN IMMEDIATE` is explicit and doesn't depend on how the provider maps isolation levels. Rejected: passing a real `DbTransaction` (more plumbing, and it must match the raw-SQL transaction anyway).
 
 ## Later / out of scope
 

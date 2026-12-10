@@ -78,6 +78,13 @@ public class RequestValidationTests
     [InlineData("\"2026-07-01T14:00:00\"")]
     [InlineData("\"2026-07-01\"")]
     [InlineData("\"garbage\"")]
+    [InlineData("\"8/1/2026 12:00 AM Z\"")]
+    [InlineData("\"Aug 1 2026 00:00:00 Z\"")]
+    [InlineData("\"2026-08-01 00:00:00Z\"")]
+    [InlineData("\"2026-08-01T00:00Z\"")]
+    [InlineData("\"2026-08-01T00:00:00.Z\"")]
+    [InlineData("\"2026-08-01T00:00:00.12345678Z\"")]
+    [InlineData("\"2026-08-01T00:00:00z\"")]
     public void NonUtcOrOffsetlessDates_AreRejected(string d) => Assert.Contains(Errors(Body(checkIn: d)), e => e.Contains("checkIn"));
 
     [Theory]

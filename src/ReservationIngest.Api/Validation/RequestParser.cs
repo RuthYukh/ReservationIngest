@@ -85,7 +85,7 @@ public static class RequestParser
             return null;
         }
         var s = el.GetString()!;
-        if (!DateTimeOffset.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.None, out var value)
+        if (!DateTimeOffset.TryParseExact(s, IsoFormats, CultureInfo.InvariantCulture, DateTimeStyles.None, out var value)
             || !HasUtcOffset(s))
         {
             errors.Add($"'{name}' must be an ISO-8601 date with offset Z or +00:00.");
@@ -93,6 +93,15 @@ public static class RequestParser
         }
         return value.ToUniversalTime();
     }
+
+    // Strict ISO-8601 date-time (seconds required, optional fraction up to 7 digits, then an offset).
+    private static readonly string[] IsoFormats =
+    {
+        "yyyy'-'MM'-'dd'T'HH':'mm':'ssK",
+        "yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'fK", "yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'ffK", "yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'fffK",
+        "yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'ffffK", "yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'fffffK",
+        "yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'ffffffK", "yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'fffffffK",
+    };
 
     // N3: only "Z" or "+00:00" accepted; no offset or any other offset is rejected.
     private static bool HasUtcOffset(string s) =>
