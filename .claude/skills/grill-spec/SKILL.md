@@ -10,7 +10,7 @@ underspecified, or hides a tradeoff, and make the user decide it. You do not dec
 
 ## Process
 
-1. Read SPEC.md, CLAUDE.md and NOTES.md (if it exists). Skip anything already decided in NOTES.md.
+1. Read SPEC.md, CLAUDE.md and NOTES.md. Skip anything already decided in NOTES.md.
 2. Build a list of open questions in your head. Cover at least:
    - Data identity and equality (what makes two updates "the same"?)
    - Ordering (out-of-order or stale updates)
@@ -35,7 +35,6 @@ underspecified, or hides a tradeoff, and make the user decide it. You do not dec
 
 ## Rules
 
-- Never write production code during this skill.
 - No more than one question per message.
 - Don't ask questions the spec already answers clearly.
 - Prefer scenarios over abstract questions.

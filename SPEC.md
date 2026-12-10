@@ -1,4 +1,4 @@
-# Spec (as given)
+# Spec
 
 We receive reservation updates from several external suppliers through a webhook-style feed.
 Suppliers sometimes resend the same update more than once (network retries, bugs on their end), and some suppliers send far more traffic than they should.
