@@ -1,0 +1,1907 @@
+ ▐▛███▛█   Claude Code v2.1.341
+▝▜██████▀  Sonnet 5.5 · API Usage Billing
+ ▝▝   ▝▝   ~/src/ReservationIngest
+
+
+❯ /model 
+  ⎿  Kept model as Sonnet 5.5
+
+❯ /grill-spec read SPEC.md and lets have a discussion about the ambiguities.    
+1. what db (SQLite or LocalDB) do you recommend and why?                        
+2. for the 'If the same reservationId arrives again but with different details' 
+same reservation means same reservationId AND supplierId                        
+3. walk me throu suggested  rate limit strategies                               
+
+  Read 3 files · 1 failed (ctrl+o to expand)
+
+⏺ Update(NOTES.md)
+  ⎿  Added 2 lines
+      2 
+      3  ## Decisions
+      4 
+      5 +- **Reservation identity**: a reservation is identified by the c
+        +omposite key (supplierId, reservationId). The same reservationId
+        + from two different suppliers is two distinct reservations. Why:
+        + user decision. Rejected: reservationId alone (cross-supplier co
+        +llisions/overwrites).                                           
+      6 +                                                                
+      7  ## Where I disagreed with Claude
+      8 
+      9  ## Later / out of scope
+
+⏺ I recorded #2 in NOTES.md: identity is the composite key (supplierId, 
+  reservationId). That means the table needs a unique constraint on that pair.
+  One supplier can't overwrite another's reservation.
+
+  1. DB: I recommend SQLite
+
+  - Portability: Microsoft.Data.Sqlite is a NuGet package, so there is nothing
+    to install. LocalDB is Windows-only, and you're on macOS.
+  - Tests: in-memory or temp-file SQLite gives each test a fresh database, which
+    suits the dedup and throttle tests.
+  - Upsert: INSERT ... ON CONFLICT(supplierId, reservationId) DO UPDATE ... 
+    WHERE <details differ> is atomic. It also tells you whether a row was
+    inserted, updated, or left unchanged, via changes(). That closes the
+    check-then-act race for simultaneous identical requests.
+  - Tradeoff: SQLite allows one writer at a time. That is fine at this scale,
+    but it is not a production-scale choice. Dapper keeps the SQL plain, so
+    moving to SQL Server later is cheap.
+
+  2. Rate limit strategies
+
+  The spec says "more than 100 requests within any rolling 60s window".
+
+  ┌─────────────┬──────────────────────┬────────────────────────────────────┐
+  │  Strategy   │     How it works     │              Tradeoff              │
+  ├─────────────┼──────────────────────┼────────────────────────────────────┤
+  │             │                      │ It is simple but wrong for this    │
+  │ Fixed       │ A counter resets     │ spec. A supplier can send 100 at   │
+  │ window      │ every 60s.           │ 0:59 and 100 at 1:01, which is 200 │
+  │             │                      │  in 2 seconds.                     │
+  ├─────────────┼──────────────────────┼────────────────────────────────────┤
+  │             │ Keep a timestamp per │ It matches "any rolling window"    │
+  │ Sliding     │  request and count   │ exactly. Memory is O(100) per      │
+  │ window log  │ those in the last    │ supplier, which is small here.     │
+  │             │ 60s.                 │                                    │
+  ├─────────────┼──────────────────────┼────────────────────────────────────┤
+  │ Sliding     │ Weight the current   │ It is cheap but only approximate.  │
+  │ window      │ and previous fixed   │ You can't write an exact boundary  │
+  │ counter     │ windows.             │ test against it.                   │
+  ├─────────────┼──────────────────────┼────────────────────────────────────┤
+  │ Token       │ Refill about 1.67    │ It is smooth, but it allows a      │
+  │ bucket      │ tokens per second,   │ different set of traffic patterns  │
+  │             │ with a burst of 100. │ than the spec states.              │
+  └─────────────┴──────────────────────┴────────────────────────────────────┘
+
+  I'd pick the sliding window log. It is the only one that is exactly "any
+  rolling 60s window", so the boundary tests are deterministic.
+
+  Some choices apply to all of them:
+
+  - State location: in-memory state (a ConcurrentDictionary keyed by supplier,
+    with a lock per supplier) resets on restart and doesn't work across multiple
+    instances. Storing it in the DB survives restarts, but it adds a write to
+    every request.
+  - Clock: inject TimeProvider so tests don't need Thread.Sleep.
+  - What counts: do throttled requests also consume quota? If they do, a
+    supplier that keeps hammering is never released. If they don't, it recovers
+    as soon as old requests age out. The spec says "until the window clears",
+    which suggests rejected requests don't count.
+
+  Question: what should be the source of truth for rate limit state, and should
+  rejected requests count toward the window?
+
+  - A. In-memory, with rejected requests not counted.
+    - Pros: simplest, fastest, and the supplier recovers as soon as old requests
+      age out.
+    - Cons: state is lost on restart and doesn't work across multiple instances.
+  - B. In-memory, with rejected requests counted.
+    - Pros: this is a harsher penalty for abusers.
+    - Cons: a supplier that keeps retrying is locked out indefinitely.
+  - C. DB-backed, with rejected requests not counted.
+    - Pros: survives restarts and works across instances.
+    - Cons: adds a DB write per request and a lot more complexity for a scoped
+      exercise.
+
+  I recommend A. It matches the spec's "until the window clears" wording, and
+  the restart and scale-out limitations can go in the "Later / out of scope"
+  section. Throttled counts for /stats would still need to be stored somewhere,
+  which I'll ask about next.
+
+  I haven't yet recorded the SQLite recommendation as a decision. Tell me
+  whether you accept it and I'll add it.
+
+✻ Brewed for 18s · done 11:23 AM
+
+❯ go with sqlite.                                                               
+  and A - it makes 2 decisions at once, where to keep the state and what        
+  request counts so log them separatly                                          
+
+⏺ Update(NOTES.md)
+  ⎿  Added 4 lines
+       4 
+       5  - **Reservation identity**: a reservation is identified by the
+          composite key (supplierId, reservationId). The same reservation
+          Id from two different suppliers is two distinct reservations. W
+          hy: user decision. Rejected: reservationId alone (cross-supplie
+          r collisions/overwrites).
+       6 
+       7 +- **Database**: SQLite via Microsoft.Data.Sqlite + Dapper; upse
+         +rt with `ON CONFLICT(supplierId, reservationId)`. Why: user acc
+         +epted recommendation (cross-platform, no install, fresh DB per 
+         +test, atomic upsert). Rejected: LocalDB (Windows-only).        
+       8 +- **Rate limit state location**: in-memory (per-supplier, locke
+         +d), not DB-backed. Why: user accepted recommendation (simplest,
+         + fastest, scoped exercise). Rejected: DB-backed (extra write pe
+         +r request, more complexity). Consequence: state resets on resta
+         +rt and isn't shared across instances (see Later / out of scope)
+         +.                                                              
+       9 +- **Rate limit: do rejected requests count**: no, throttled req
+         +uests do not consume window quota, so the supplier recovers as 
+         +soon as old accepted requests age out. Why: matches the spec's 
+         +"until the window clears". Rejected: counting rejected requests
+         + (supplier that keeps retrying is locked out indefinitely).    
+      10 +                                                               
+      11  ## Where I disagreed with Claude
+      12 
+      13  ## Later / out of scope
+
+⏺ Update(NOTES.md)
+  ⎿  Added 2 lines
+      11  ## Where I disagreed with Claude
+      12 
+      13  ## Later / out of scope
+      14 +                                                               
+      15 +- Rate limit state is lost on restart and not shared across mul
+         +tiple instances.                                               
+
+⏺ I logged three separate decisions in NOTES.md: the database, where rate limit
+  state lives, and whether rejected requests count. The restart and
+  multi-instance limitation is under "Later / out of scope".
+
+  Next question: what does "same details" mean, and what happens when a stale
+  update arrives?
+
+  Scenario: a supplier sends price: 450 with updatedAtUtc: 10:15, then price: 
+  500 with updatedAtUtc: 10:20. A network retry then redelivers the first
+  message, so the 10:15 update arrives after the 10:20 one.
+
+  - A. Last write wins, ignoring updatedAtUtc.
+    - Pros: simplest.
+    - Cons: the stale retry overwrites the newer price with 450, so the data is
+      silently wrong.
+  - B. Apply an update only if its updatedAtUtc is newer than the stored one.
+    - Pros: retries and reordering are safe.
+    - Cons: you must define the response for a stale update, and what happens on
+      an equal timestamp with different details.
+  - C. B, plus updatedAtUtc is excluded from the "same details" comparison.
+    - Pros: a pure resend with a new timestamp but identical room, dates, and
+      price counts as unchanged and doesn't write.
+    - Cons: the stored updatedAtUtc is then not bumped on those resends.
+
+  I recommend B. Suppliers do retry out of order, and silently reverting to an
+  older price is the worst failure for this service. I'd treat "same details" as
+  room, dates, and price, and decide separately how a stale update is reported.
+
+  Which option do you want, and for an equal updatedAtUtc with different
+  details, should we reject it or apply it?
+
+✻ Cooked for 10s · done 11:42 AM
+
+❯ B, c is not good. what if 2 identical reservations arrive at 10:00 and 10:10  
+  but a delayed 10:05 arrives in a higher price? the latest (10:10) should be   
+  the one that counts                                                           
+
+⏺ Update(NOTES.md)
+  ⎿  Added 1 line
+       7  - **Database**: SQLite via Microsoft.Data.Sqlite + Dapper; upse
+          rt with `ON CONFLICT(supplierId, reservationId)`. Why: user acc
+          epted recommendation (cross-platform, no install, fresh DB per
+          test, atomic upsert). Rejected: LocalDB (Windows-only).
+       8  - **Rate limit state location**: in-memory (per-supplier, locke
+          d), not DB-backed. Why: user accepted recommendation (simplest,
+           fastest, scoped exercise). Rejected: DB-backed (extra write pe
+          r request, more complexity, throttled traffic still costs a DB
+          write). Consequence: state resets on restart and isn't shared a
+          cross instances (see Later / out of scope).
+       9  - **Rate limit: do rejected requests count**: no, throttled req
+          uests do not consume window quota, so the supplier recovers as
+          soon as old accepted requests age out. Why: matches the spec's
+          "until the window clears". Rejected: counting rejected requests
+           (supplier that keeps retrying is locked out indefinitely).
+      10 +- **Out-of-order updates**: an update is applied only if its `u
+         +pdatedAtUtc` is newer than the stored one for (supplierId, rese
+         +rvationId); older updates are ignored, so the latest `updatedAt
+         +Utc` always wins regardless of arrival order. Why: user example
+         +: 10:00 and 10:10 arrive, then a delayed 10:05 with a higher pr
+         +ice must not overwrite the 10:10 one. Rejected: last-write-wins
+         + by arrival (stale retry reverts data); excluding `updatedAtUtc
+         +` from the comparison (option C).                              
+      11 
+      12  ## Where I disagreed with Claude
+      13 
+
+⏺ I recorded the ordering rule: the latest updatedAtUtc wins, and older updates
+  are ignored. Your 10:00 / 10:10 / delayed 10:05 example is now the test case
+  for it.
+
+  Rejecting C leaves the equal-timestamp case open. That is an edge case I want
+  to pin down.
+
+  Scenario: the stored record has updatedAtUtc = 10:10 and price = 450. The
+  supplier sends a message with the same 10:10 timestamp and price = 500. This
+  could be a bug on their end, or two systems stamping the same second.
+
+  - A. Reject it as a conflict.
+    - Pros: nothing is silently changed, and the conflict is visible to the
+      supplier.
+    - Cons: it needs a new response status, and a legitimate fix from the
+      supplier is blocked until they bump the timestamp.
+  - B. Treat it as stale and ignore it.
+    - Pros: this is a simple strict "newer wins" rule, so first write wins on a
+      tie.
+    - Cons: the supplier's correction is lost silently, and they may think it
+      was applied.
+  - C. Apply it.
+    - Pros: a rule of "newer or equal wins" means a supplier correcting a bad
+      price without bumping the timestamp still works.
+    - Cons: equal timestamps with different data are accepted in arrival order,
+      so the outcome depends on which message arrives last.
+
+  I recommend A. The service can't know which of the two messages is right, so
+  it should say so rather than guess. B and C both hide the conflict.
+
+  Which option do you want for an equal updatedAtUtc with different details?
+
+✻ Churned for 10s · done 11:50 AM
+
+❯ the first one gets written and the second one rejected with conflct 409, its  
+  simple even tho the result depends on arrival time, im willing to live with   
+  this. add a test for this.                                                    
+
+⏺ Update(NOTES.md)
+  ⎿  Added 1 line
+       8  - **Rate limit state location**: in-memory (per-supplier, locke
+          d), not DB-backed. Why: user accepted recommendation (simplest,
+           fastest, scoped exercise). Rejected: DB-backed (extra write pe
+          r request, more complexity, throttled traffic still costs a DB
+          write). Consequence: state resets on restart and isn't shared a
+          cross instances (see Later / out of scope).
+       9  - **Rate limit: do rejected requests count**: no, throttled req
+          uests do not consume window quota, so the supplier recovers as
+          soon as old accepted requests age out. Why: matches the spec's
+          "until the window clears". Rejected: counting rejected requests
+           (supplier that keeps retrying is locked out indefinitely).
+      10  - **Out-of-order updates**: an update is applied only if its `u
+          pdatedAtUtc` is newer than the stored one for (supplierId, rese
+          rvationId); older updates are ignored, so the latest `updatedAt
+          Utc` always wins regardless of arrival order. Why: user example
+          : 10:00 and 10:10 arrive, then a delayed 10:05 with a higher pr
+          ice must not overwrite the 10:10 one. Rejected: last-write-wins
+           by arrival (stale retry reverts data); excluding `updatedAtUtc
+          ` from the comparison (option C).
+      11 +- **Equal `updatedAtUtc`, different details**: first write is k
+         +ept, the second is rejected with `409 Conflict` and the stored 
+         +record is unchanged. Result depends on arrival order. Why: user
+         +: simple, willing to live with arrival-order dependence. Reject
+         +ed: ignore silently (hides the conflict), apply (arrival-order 
+         +overwrite). Test: `Ingest_SameTimestampDifferentDetails_Returns
+         +409AndKeepsFirst` (also covers the identical-details-same-times
+         +tamp case being "unchanged", not 409).                         
+      12 
+      13  ## Where I disagreed with Claude
+      14 
+
+⏺ I logged the decision: the first write is kept and the second gets 409 
+  Conflict. I also recorded the test
+  Ingest_SameTimestampDifferentDetails_Returns409AndKeepsFirst. No code exists
+  yet, so the test will be written when we build.
+
+  Next is the response for a stale update, which is an older updatedAtUtc with
+  different details.
+
+  Scenario: the stored record has updatedAtUtc = 10:10. A delayed 10:05 retry
+  arrives with a different price. We now ignore it, but the supplier's client
+  still needs a status code to act on.
+
+  - A. 200 OK with {"status":"ignored_stale"}.
+    - Pros: it isn't an error, so the supplier's retry logic stops cleanly. The
+      body says what happened.
+    - Cons: the status code alone doesn't distinguish it from other outcomes, so
+      clients must read the body.
+  - B. 409 Conflict, the same as the tie case.
+    - Pros: one rule for all rejected updates.
+    - Cons: a harmless late retry looks like a failure. Suppliers may keep
+      retrying it or alert on it.
+  - C. 202 Accepted with a body that says it was ignored.
+    - Pros: it is distinct from a normal 200.
+    - Cons: 202 means "will process later", which is misleading here.
+
+  I recommend A. A stale retry is expected behaviour, not a conflict. 409 should
+  be reserved for the case we can't resolve, which is the tie.
+
+  Which status and body do you want for a stale update?
+
+✻ Churned for 9s · done 12:00 PM
+
+❯ a, conflict is not good because its not the case, and 202 accepted doesnt     
+  indicate it was ignored. however its already been decided earlier, log it.    
+  use status 'stale' to keep the response body clean { status, reservationId,   
+  updatedAt)                                                                    
+
+⏺ Update(NOTES.md)
+  ⎿  Added 1 line
+       9  - **Rate limit: do rejected requests count**: no, throttled req
+          uests do not consume window quota, so the supplier recovers as
+          soon as old accepted requests age out. Why: matches the spec's
+          "until the window clears". Rejected: counting rejected requests
+           (supplier that keeps retrying is locked out indefinitely).
+      10  - **Out-of-order updates**: an update is applied only if its `u
+          pdatedAtUtc` is newer than the stored one for (supplierId, rese
+          rvationId); older updates are ignored, so the latest `updatedAt
+          Utc` always wins regardless of arrival order. Why: user example
+          : 10:00 and 10:10 arrive, then a delayed 10:05 with a higher pr
+          ice must not overwrite the 10:10 one. Rejected: last-write-wins
+           by arrival (stale retry reverts data); excluding `updatedAtUtc
+          ` from the comparison (option C).
+      11  - **Equal `updatedAtUtc`, different details**: first write is k
+          ept, the second is rejected with `409 Conflict` and the stored
+          record is unchanged. Result depends on arrival order. Why: user
+          : simple, willing to live with arrival-order dependence. Reject
+          ed: ignore silently (hides the conflict), apply (arrival-order
+          overwrite). Test: `Ingest_SameTimestampDifferentDetails_Returns
+          409AndKeepsFirst` (also covers the identical-details-same-times
+          tamp case being "unchanged", not 409).
+      12 +- **Stale update response**: an update with `updatedAtUtc` olde
+         +r than the stored one is ignored (no write) and returns `200 OK
+         +` with body `{ "status": "stale", "reservationId": ..., "update
+         +dAt": ... }`. Why: a late retry is expected behaviour, not a co
+         +nflict; 409 would misrepresent it and 202 doesn't signal "ignor
+         +ed". Rejected: 409 Conflict, 202 Accepted. Test: `Ingest_OlderT
+         +imestamp_Returns200StaleAndKeepsNewer` (covers the 10:00 / 10:1
+         +0 / delayed 10:05 scenario).                                   
+      13 
+      14  ## Where I disagreed with Claude
+      15 
+
+⏺ I logged it. A stale update gets 200 OK with { "status": "stale", 
+  "reservationId", "updatedAt" }. The test is
+  Ingest_OlderTimestamp_Returns200StaleAndKeepsNewer.
+
+  For updatedAt I assumed the stored (winning) timestamp, not the one that was
+  sent. Tell me if you meant the sent one.
+
+  The next question is the response body for the other outcomes, so all the
+  statuses stay consistent.
+
+  Scenario: the service now has four outcomes: new, updated, unchanged, and
+  throttled. The two you've decided are stale (200) and conflict (409).
+
+  - A. Same body shape for every outcome, with only the status string and HTTP 
+    code varying.
+    - 201 with created, 200 with updated / unchanged / stale, 409 with conflict,
+      429 with throttled plus a Retry-After header.
+    - Pros: one shape for clients, and status is the single field they read.
+    - Cons: throttled and conflict carry fields like updatedAt that may not
+      apply.
+  - B. Different body shapes per outcome.
+    - Pros: each response contains only what is relevant.
+    - Cons: clients need per-status parsing.
+  - C. Status code only for some outcomes, such as 429 with an empty body.
+    - Pros: minimal.
+    - Cons: inconsistent, and a 429 without a Retry-After header isn't helpful.
+
+  I recommend A. It follows the shape you chose for stale, and Retry-After is
+  the standard way for a client to learn when the window clears.
+
+  Do you want one shape for all outcomes, and should created return 201 or 200?
+
+✻ Sautéed for 8s · done 12:08 PM
+
+❯ a, '{ "status", "reservationId", "stored updatedAt" }' is response body for   
+  all responses. why 4 outcomes? created(201), updated/ unchanged/ stale(200),  
+  conflict(429+ProblemDetails since its not an ingest outcome+retry after) are  
+  5.                                                                            
+
+⏺ Update(NOTES.md)
+  ⎿  Added 1 line
+      10  - **Out-of-order updates**: an update is applied only if its `u
+          pdatedAtUtc` is newer than the stored one for (supplierId, rese
+          rvationId); older updates are ignored, so the latest `updatedAt
+          Utc` always wins regardless of arrival order. Why: user example
+          : 10:00 and 10:10 arrive, then a delayed 10:05 with a higher pr
+          ice must not overwrite the 10:10 one. Rejected: last-write-wins
+           by arrival (stale retry reverts data); excluding `updatedAtUtc
+          ` from the comparison (option C).
+      11  - **Equal `updatedAtUtc`, different details**: first write is k
+          ept, the second is rejected with `409 Conflict` and the stored
+          record is unchanged. Result depends on arrival order. Why: user
+          : simple, willing to live with arrival-order dependence. Reject
+          ed: ignore silently (hides the conflict), apply (arrival-order
+          overwrite). Test: `Ingest_SameTimestampDifferentDetails_Returns
+          409AndKeepsFirst` (also covers the identical-details-same-times
+          tamp case being "unchanged", not 409).
+      12  - **Stale update response**: an update with `updatedAtUtc` olde
+          r than the stored one is ignored (no write) and returns `200 OK
+          ` with body `{ "status": "stale", "reservationId": ..., "update
+          dAt": ... }`. Why: a late retry is expected behaviour, not a co
+          nflict; 409 would misrepresent it and 202 doesn't signal "ignor
+          ed". Rejected: 409 Conflict, 202 Accepted. Test: `Ingest_OlderT
+          imestamp_Returns200StaleAndKeepsNewer` (covers the 10:00 / 10:1
+          0 / delayed 10:05 scenario).
+      13 +- **Ingest response contract**: body for ingest outcomes is `{ 
+         +"status", "reservationId", "updatedAt" }` where `updatedAt` is 
+         +the stored timestamp. `created` = 201; `updated` / `unchanged` 
+         +/ `stale` = 200. Throttled = `429` with ProblemDetails and a `R
+         +etry-After` header (throttling is not an ingest outcome, so it 
+         +does not use the ingest body). Why: user: one shape for clients
+         + to read, status string is the single discriminator. Rejected: 
+         +per-outcome body shapes; status-only responses. Tests: one per 
+         +status code/body (`Ingest_New_Returns201Created`, `Ingest_Updat
+         +ed_Returns200Updated`, `Ingest_Identical_Returns200Unchanged`, 
+         +`Ingest_Throttled_Returns429WithRetryAfterAndProblemDetails`). 
+      14 
+      15  ## Where I disagreed with Claude
+      16 
+
+⏺ You're right about the count. There are six outcomes: created, updated,
+  unchanged, stale, conflict, and throttled. I only counted the four that were
+  still open and left out the two we had already decided.
+
+  In your message, conflict(429…) looks like a mix-up. I read it as 409 for
+  conflict and 429 for throttled. I logged the rest of what you said: the common
+  body, 201 for created, 200 for updated, unchanged and stale, and 429 with
+  ProblemDetails and Retry-After for throttled.
+
+  I haven't logged the shape of the 409 body, because your rule leaves it
+  unclear.
+
+  Scenario: an equal-timestamp conflict arrives. You said throttled isn't an
+  ingest outcome, so it gets ProblemDetails. The conflict is an ingest outcome,
+  since the service looked at the reservation and refused it.
+
+  - A. 409 uses the common ingest body.
+    - The body is { "status": "conflict", "reservationId", "updatedAt" }, where
+      updatedAt is the stored timestamp.
+    - Pros: it is consistent with all the other ingest outcomes, and the client
+      reads one field.
+    - Cons: it doesn't explain what conflicted.
+  - B. 409 uses ProblemDetails.
+    - Pros: it can describe the conflict in detail, such as "same updatedAtUtc,
+      different price".
+    - Cons: clients now parse two shapes for outcomes of the same endpoint.
+  - C. Common body plus an extra detail field, only on conflict.
+    - Pros: the shape stays the same and it explains the conflict.
+    - Cons: the body is no longer identical across outcomes.
+
+  I recommend A. It follows your rule for ingest outcomes, and the supplier
+  already knows the stored timestamp equals theirs, so it is clear why the
+  update was rejected.
+
+  Which shape do you want for the 409 body?
+
+✻ Cooked for 12s · done 12:33 PM
+
+❯ my bad, conflict is 409, trhottled 429. lets go with A and call updatedAt     
+  storedUpdatedAt to avoid confusion.                                           
+  correction about the 6 outcomes - throuttle isnt an outcome, its a rejection  
+  just like 400 validation so these should have problemDetails. log it all      
+
+⏺ Update(NOTES.md)
+  ⎿  Added 3 lines, removed 1 line
+      10  - **Out-of-order updates**: an update is applied only if its `u
+          pdatedAtUtc` is newer than the stored one for (supplierId, rese
+          rvationId); older updates are ignored, so the latest `updatedAt
+          Utc` always wins regardless of arrival order. Why: user example
+          : 10:00 and 10:10 arrive, then a delayed 10:05 with a higher pr
+          ice must not overwrite the 10:10 one. Rejected: last-write-wins
+           by arrival (stale retry reverts data); excluding `updatedAtUtc
+          ` from the comparison (option C).
+      11  - **Equal `updatedAtUtc`, different details**: first write is k
+          ept, the second is rejected with `409 Conflict` and the stored
+          record is unchanged. Result depends on arrival order. Why: user
+          : simple, willing to live with arrival-order dependence. Reject
+          ed: ignore silently (hides the conflict), apply (arrival-order
+          overwrite). Test: `Ingest_SameTimestampDifferentDetails_Returns
+          409AndKeepsFirst` (also covers the identical-details-same-times
+          tamp case being "unchanged", not 409).
+      12  - **Stale update response**: an update with `updatedAtUtc` olde
+          r than the stored one is ignored (no write) and returns `200 OK
+          ` with body `{ "status": "stale", "reservationId": ..., "update
+          dAt": ... }`. Why: a late retry is expected behaviour, not a co
+          nflict; 409 would misrepresent it and 202 doesn't signal "ignor
+          ed". Rejected: 409 Conflict, 202 Accepted. Test: `Ingest_OlderT
+          imestamp_Returns200StaleAndKeepsNewer` (covers the 10:00 / 10:1
+          0 / delayed 10:05 scenario).
+      13 -- **Ingest response contract**: body for ingest outcomes is `{ 
+         -"status", "reservationId", "updatedAt" }` where `updatedAt` is 
+         -the stored timestamp. `created` = 201; `updated` / `unchanged` 
+         -/ `stale` = 200. Throttled = `429` with ProblemDetails and a `R
+         -etry-After` header (throttling is not an ingest outcome, so it 
+         -does not use the ingest body). Why: user: one shape for clients
+         - to read, status string is the single discriminator. Rejected: 
+         -per-outcome body shapes; status-only responses. Tests: one per 
+         -status code/body (`Ingest_New_Returns201Created`, `Ingest_Updat
+         -ed_Returns200Updated`, `Ingest_Identical_Returns200Unchanged`, 
+         -`Ingest_Throttled_Returns429WithRetryAfterAndProblemDetails`). 
+      13 +- **Ingest response contract**: there are 5 ingest outcomes, al
+         +l with body `{ "status", "reservationId", "storedUpdatedAt" }` 
+         +(`storedUpdatedAt` = the timestamp currently stored, renamed fr
+         +om `updatedAt` to avoid confusion with the request's `updatedAt
+         +Utc`): `created` = 201; `updated` / `unchanged` / `stale` = 200
+         +; `conflict` = 409 (equal `updatedAtUtc`, different details; no
+         + extra detail field). Why: user: one shape for clients, `status
+         +` is the single discriminator. Rejected: per-outcome body shape
+         +s; status-only responses; ProblemDetails for 409 (two shapes fo
+         +r outcomes of one endpoint); extra `detail` field on conflict. 
+      14 +- **Rejections vs outcomes**: throttling (`429`, with `Retry-Af
+         +ter` header) and validation failures (`400`) are rejections, no
+         +t ingest outcomes, so they return ProblemDetails, not the inges
+         +t body. Why: user: the service never processed the reservation,
+         + so no status/storedUpdatedAt exists to report. Rejected: inges
+         +t body for 429/400.                                            
+      15 +- **Response tests**: `Ingest_New_Returns201Created`, `Ingest_U
+         +pdated_Returns200Updated`, `Ingest_Identical_Returns200Unchange
+         +d`, `Ingest_OlderTimestamp_Returns200StaleAndKeepsNewer`, `Inge
+         +st_SameTimestampDifferentDetails_Returns409AndKeepsFirst`, `Ing
+         +est_Throttled_Returns429WithRetryAfterAndProblemDetails`, `Inge
+         +st_InvalidBody_Returns400ProblemDetails`.                      
+      16 
+      17  ## Where I disagreed with Claude
+      18 
+⏺ I logged all of it in NOTES.md.
+
+  - Ingest outcomes: there are five: created (201), updated, unchanged and stale
+    (200), and conflict (409). All five use the body { status, reservationId, 
+    storedUpdatedAt }.
+  - Rejections: 429 throttled, with Retry-After, and 400 validation both return
+    ProblemDetails.
+  - Tests: I listed one test per response in the notes.
+
+  Next question: what counts as "invalid" for 400, and what is the rate limit
+  order relative to validation?
+
+  Scenario: a supplier sends 150 malformed requests with a missing
+  reservationId. The pipeline can reject on 400 first, or throttle first.
+
+  - A. Throttle first, then validate.
+    - Order: check the rate limit using supplierId, then validate the body.
+    - Pros: it protects the service from floods of junk. A bad-but-chatty
+      supplier gets 429.
+    - Cons: if supplierId itself is missing or invalid, there is no key to
+      throttle on.
+  - B. Validate first, then throttle.
+    - Pros: malformed requests never touch the limiter state.
+    - Cons: a malformed flood bypasses the limit completely, and the spec says
+      "more than 100 requests".
+  - C. Throttle first, but only when supplierId is present and well-formed.
+    - Pros: junk with a valid supplierId is limited, and requests with no usable
+      supplier get a plain 400.
+    - Cons: it takes more logic to explain.
+
+  I recommend C. It counts every request the spec means by "requests", and it
+  handles the no-supplier case instead of leaving it undefined.
+
+  Which order do you want? Also, should a request that gets a 400 count toward
+  the 100-request quota?
+
+✻ Sautéed for 11s · done 12:40 PM
+
+❯ 1. what counts as valid: supplierId, reservationId, roomId required and       
+  non-blank, now < checkin < checkout, price >=0,updatedAtUtc required. the     
+  dates are UTC.                                                                
+  2. c is good. since the supplier is in the body unparsable json without       
+  supplier id do not get throttled and its a hole im ok with, log it (in        
+  productions id expect the supplier id to come from a header)                  
+
+⏺ Update(NOTES.md)
+  ⎿  Added 2 lines
+      13  - **Ingest response contract**: there are 5 ingest outcomes, al
+          l with body `{ "status", "reservationId", "storedUpdatedAt" }`
+          (`storedUpdatedAt` = the timestamp currently stored, renamed fr
+          om `updatedAt` to avoid confusion with the request's `updatedAt
+          Utc`): `created` = 201; `updated` / `unchanged` / `stale` = 200
+          ; `conflict` = 409 (equal `updatedAtUtc`, different details; no
+           extra detail field). Why: user: one shape for clients, `status
+          ` is the single discriminator. Rejected: per-outcome body shape
+          s; status-only responses; ProblemDetails for 409 (two shapes fo
+          r outcomes of one endpoint); extra `detail` field on conflict.
+      14  - **Rejections vs outcomes**: throttling (`429`, with `Retry-Af
+          ter` header) and validation failures (`400`) are rejections, no
+          t ingest outcomes, so they return ProblemDetails, not the inges
+          t body. Why: user: the service never processed the reservation,
+           so no status/storedUpdatedAt exists to report. Rejected: inges
+          t body for 429/400.
+      15  - **Response tests**: `Ingest_New_Returns201Created`, `Ingest_U
+          pdated_Returns200Updated`, `Ingest_Identical_Returns200Unchange
+          d`, `Ingest_OlderTimestamp_Returns200StaleAndKeepsNewer`, `Inge
+          st_SameTimestampDifferentDetails_Returns409AndKeepsFirst`, `Ing
+          est_Throttled_Returns429WithRetryAfterAndProblemDetails`, `Inge
+          st_InvalidBody_Returns400ProblemDetails`.
+      16 +- **Validation rules (400)**: `supplierId`, `reservationId`, `r
+         +oomId` required and non-blank; `now < checkIn < checkOut`; `pri
+         +ce >= 0`; `updatedAtUtc` required; dates are UTC. Why: user. Re
+         +jected: n/a. Tests: one per rule (`Ingest_BlankSupplierId_Retur
+         +ns400`, ..., `Ingest_CheckOutBeforeCheckIn_Returns400`, `Ingest
+         +_NegativePrice_Returns400`, `Ingest_MissingUpdatedAtUtc_Returns
+         +400`).                                                         
+      17 +- **Pipeline order**: throttle first, then validate, then upser
+         +t. Throttling applies only when `supplierId` is present and wel
+         +l-formed in the body; unparsable JSON or a missing/blank `suppl
+         +ierId` gets a plain `400` and is never throttled (known hole). 
+         +Why: user: counts junk with a valid supplierId as requests, per
+         + the spec; in production supplierId would come from a header so
+         + the limiter wouldn't depend on the body. Rejected: validate fi
+         +rst (malformed flood bypasses the limit); always throttle (no k
+         +ey without supplierId). Consequence: requests that later fail v
+         +alidation with `400` still count toward the supplier's quota (i
+         +mplied by throttle-before-validate; to be confirmed). Test: `In
+         +gest_MalformedBodyWithoutSupplierId_Returns400AndIsNotThrottled
+         +`, `Ingest_InvalidBodiesWithValidSupplier_CountTowardQuota`.   
+      18 
+      19  ## Where I disagreed with Claude
+      20 
+
+⏺ Update(NOTES.md)
+  ⎿  Added 1 line
+      21  ## Later / out of scope
+      22 
+      23  - Rate limit state is lost on restart and not shared across mul
+          tiple instances.
+      24 +- Requests with unparsable JSON or no `supplierId` in the body 
+         +are not throttled; in production the supplierId would come from
+         + a header.                                                     
+
+⏺ I logged the validation rules and the pipeline order, and I added the
+  unthrottled no-supplierId hole to "Later / out of scope". I also wrote down
+  that a request that fails validation still counts toward the quota. That
+  follows from throttling first, but you haven't confirmed it, so say so if you
+  disagree.
+
+  One of the validation rules concerns me: now < checkIn.
+
+  Scenario: a guest checks in on Aug 1. On Aug 2 the supplier sends a price
+  correction or an early-checkout update for that same reservation. The check-in
+  date is now in the past, so the request gets 400 and the update is lost. The
+  same happens if a supplier backfills historical reservations, or retries an
+  old message after a long outage.
+
+  - A. Keep now < checkIn on every request.
+    - Pros: it is simple and it blocks obviously stale or bogus data.
+    - Cons: legitimate updates to reservations that are in progress or finished
+      are rejected, and the supplier can't fix them.
+  - B. Apply now < checkIn only when creating a new reservation.
+    - Pros: existing reservations can still be updated after check-in.
+    - Cons: the rule depends on database state, so validation and storage logic
+      mix. A new reservation with a past check-in is still rejected.
+  - C. Drop the now check and keep only checkIn < checkOut.
+    - Pros: no time dependence, and tests don't need the clock for validation.
+    - Cons: junk dates in the past are accepted.
+
+  I recommend B if you want a "no bookings in the past" rule, and C if you want
+  ingest to be a faithful recorder of what the supplier says. For a feed that
+  receives retries and corrections, I'd lean toward B.
+
+  Which option do you want for the now < checkIn rule?
+
+✻ Churned for 13s · done 12:55 PM
+
+❯ c, i made a mistake, i meant that a check in the past is NOT invalid!! make   
+  sure NOTES.md is logged correctly                                             
+
+⏺ Update(NOTES.md)
+  ⎿  Added 1 line, removed 1 line
+      13  - **Ingest response contract**: there are 5 ingest outcomes, al
+          l with body `{ "status", "reservationId", "storedUpdatedAt" }`
+          (`storedUpdatedAt` = the timestamp currently stored, renamed fr
+          om `updatedAt` to avoid confusion with the request's `updatedAt
+          Utc`): `created` = 201; `updated` / `unchanged` / `stale` = 200
+          ; `conflict` = 409 (equal `updatedAtUtc`, different details; no
+           extra detail field). Why: user: one shape for clients, `status
+          ` is the single discriminator. Rejected: per-outcome body shape
+          s; status-only responses; ProblemDetails for 409 (two shapes fo
+          r outcomes of one endpoint); extra `detail` field on conflict.
+      14  - **Rejections vs outcomes**: throttling (`429`, with `Retry-Af
+          ter` header) and validation failures (`400`) are rejections, no
+          t ingest outcomes, so they return ProblemDetails, not the inges
+          t body. Why: user: the service never processed the reservation,
+           so no status/storedUpdatedAt exists to report. Rejected: inges
+          t body for 429/400.
+      15  - **Response tests**: `Ingest_New_Returns201Created`, `Ingest_U
+          pdated_Returns200Updated`, `Ingest_Identical_Returns200Unchange
+          d`, `Ingest_OlderTimestamp_Returns200StaleAndKeepsNewer`, `Inge
+          st_SameTimestampDifferentDetails_Returns409AndKeepsFirst`, `Ing
+          est_Throttled_Returns429WithRetryAfterAndProblemDetails`, `Inge
+          st_InvalidBody_Returns400ProblemDetails`.
+      16 -- **Validation rules (400)**: `supplierId`, `reservationId`, `r
+         -oomId` required and non-blank; `now < checkIn < checkOut`; `pri
+         -ce >= 0`; `updatedAtUtc` required; dates are UTC. Why: user. Re
+         -jected: n/a. Tests: one per rule (`Ingest_BlankSupplierId_Retur
+         -ns400`, ..., `Ingest_CheckOutBeforeCheckIn_Returns400`, `Ingest
+         -_NegativePrice_Returns400`, `Ingest_MissingUpdatedAtUtc_Returns
+         -400`).                                                         
+      16 +- **Validation rules (400)**: `supplierId`, `reservationId`, `r
+         +oomId` required and non-blank; `checkIn < checkOut`; `price >= 
+         +0`; `updatedAtUtc` required; dates are UTC. A check-in in the p
+         +ast is VALID (no `now` comparison). Why: user: corrections, in-
+         +progress/finished reservations, backfills and late retries must
+         + be accepted; also no clock dependence in validation. Rejected:
+         + `now < checkIn` on every request (blocks legitimate updates), 
+         +`now < checkIn` on create only (validation depends on DB state)
+         +. Tests: one per rule (`Ingest_BlankSupplierId_Returns400`, ...
+         +, `Ingest_CheckOutNotAfterCheckIn_Returns400`, `Ingest_Negative
+         +Price_Returns400`, `Ingest_MissingUpdatedAtUtc_Returns400`, `In
+         +gest_PastCheckIn_IsAccepted`).                                 
+      17  - **Pipeline order**: throttle first, then validate, then upser
+          t. Throttling applies only when `supplierId` is present and wel
+          l-formed in the body; unparsable JSON or a missing/blank `suppl
+          ierId` gets a plain `400` and is never throttled (known hole).
+          Why: user: counts junk with a valid supplierId as requests, per
+           the spec; in production supplierId would come from a header so
+           the limiter wouldn't depend on the body. Rejected: validate fi
+          rst (malformed flood bypasses the limit); always throttle (no k
+          ey without supplierId). Consequence: requests that later fail v
+          alidation with `400` still count toward the supplier's quota (i
+          mplied by throttle-before-validate; to be confirmed). Test: `In
+          gest_MalformedBodyWithoutSupplierId_Returns400AndIsNotThrottled
+          `, `Ingest_InvalidBodiesWithValidSupplier_CountTowardQuota`.
+      18 
+      19  ## Where I disagreed with Claude
+
+⏺ I corrected NOTES.md. The valid rules are now checkIn < checkOut and price >= 
+  0, with supplierId, reservationId and roomId required and non-blank, and
+  updatedAtUtc required. A past check-in is valid. I replaced the old test name
+  with Ingest_PastCheckIn_IsAccepted. I also changed CheckOutBeforeCheckIn to
+  CheckOutNotAfterCheckIn, so an equal check-in and check-out is covered too.
+
+  Next is what /stats counts.
+
+  Scenario: a supplier sends 10 requests with these results: 3 created, 2
+  updated, 2 unchanged, 1 stale, 1 409, and 1 400. After that it is throttled 5
+  times. The spec says /stats returns "ingested vs throttled", but "ingested"
+  could mean several different counts.
+
+  - A. ingested = created + updated only, meaning actual writes.
+    - Pros: it matches "reservations ingested", because it counts only rows that
+      changed.
+    - Cons: the 4 non-writing requests (unchanged, stale, conflict, validation)
+      are not reported anywhere.
+  - B. ingested = every request that passed throttling and validation, and 
+    throttled = every 429.
+    - Pros: it is a simple traffic view that matches the pipeline.
+    - Cons: "ingested" would include requests that didn't change anything, which
+      is misleading.
+  - C. A breakdown with one counter per status.
+    - The counters would be created, updated, unchanged, stale, conflict,
+      invalid and throttled.
+    - Pros: it is the most informative and lets you check the dedup logic from
+      /stats.
+    - Cons: it goes beyond the two numbers the spec asks for, but the extra
+      counters are cheap.
+
+  I recommend C, with ingested kept as created + updated. That gives the spec's
+  two headline numbers, and the breakdown makes the dedup logic visible and
+  easier to test.
+
+  Which counters do you want in /stats? Also, should stats be stored in memory
+  or in the DB, given that restarts reset the rate limiter?
+
+✻ Brewed for 10s · done 1:07 PM
+
+❯ c, but i think the stats should be stored in the db (atomically ofcourse)     
+  together with the reservation upsert. so throttle check is done in memory but 
+  throttle achieved (each 429) is saved in db                                   
+
+⏺ Update(NOTES.md)
+  ⎿  Added 2 lines
+      15  - **Response tests**: `Ingest_New_Returns201Created`, `Ingest_U
+          pdated_Returns200Updated`, `Ingest_Identical_Returns200Unchange
+          d`, `Ingest_OlderTimestamp_Returns200StaleAndKeepsNewer`, `Inge
+          st_SameTimestampDifferentDetails_Returns409AndKeepsFirst`, `Ing
+          est_Throttled_Returns429WithRetryAfterAndProblemDetails`, `Inge
+          st_InvalidBody_Returns400ProblemDetails`.
+      16  - **Validation rules (400)**: `supplierId`, `reservationId`, `r
+          oomId` required and non-blank; `checkIn < checkOut`; `price >=
+          0`; `updatedAtUtc` required; dates are UTC. A check-in in the p
+          ast is VALID (no `now` comparison). Why: user: corrections, in-
+          progress/finished reservations, backfills and late retries must
+           be accepted; also no clock dependence in validation. Rejected:
+           `now < checkIn` on every request (blocks legitimate updates),
+          `now < checkIn` on create only (validation depends on DB state)
+          . Tests: one per rule (`Ingest_BlankSupplierId_Returns400`, ...
+          , `Ingest_CheckOutNotAfterCheckIn_Returns400`, `Ingest_Negative
+          Price_Returns400`, `Ingest_MissingUpdatedAtUtc_Returns400`, `In
+          gest_PastCheckIn_IsAccepted`).
+      17  - **Pipeline order**: throttle first, then validate, then upser
+          t. Throttling applies only when `supplierId` is present and wel
+          l-formed in the body; unparsable JSON or a missing/blank `suppl
+          ierId` gets a plain `400` and is never throttled (known hole).
+          Why: user: counts junk with a valid supplierId as requests, per
+           the spec; in production supplierId would come from a header so
+           the limiter wouldn't depend on the body. Rejected: validate fi
+          rst (malformed flood bypasses the limit); always throttle (no k
+          ey without supplierId). Consequence: requests that later fail v
+          alidation with `400` still count toward the supplier's quota (i
+          mplied by throttle-before-validate; to be confirmed). Test: `In
+          gest_MalformedBodyWithoutSupplierId_Returns400AndIsNotThrottled
+          `, `Ingest_InvalidBodiesWithValidSupplier_CountTowardQuota`.
+      18 +- **Stats counters**: per-supplier counters, one per status: `c
+         +reated`, `updated`, `unchanged`, `stale`, `conflict`, `invalid`
+         +, `throttled`; headline `ingested` = `created + updated`. Why: 
+         +user: full breakdown makes dedup logic visible and testable. Re
+         +jected: only two counters; counting every non-throttled request
+         + as ingested.                                                  
+      19 +- **Stats storage**: counters live in the DB (not memory). For 
+         +processed requests the counter increment is in the same transac
+         +tion as the reservation upsert, so the stats can never disagree
+         + with the data. Each `429` increments `throttled` in the DB, in
+         + its own write, even though the throttle decision itself is mad
+         +e in memory. `invalid` (400 with a valid supplierId) is also a 
+         +DB increment, separate write. Why: user: stats must survive res
+         +tarts and be atomic with the write. Rejected: in-memory stats (
+         +lost on restart). Tests: `Ingest_Created_IncrementsCreatedAtomi
+         +callyWithUpsert` (e.g. failed upsert rolls back the counter), `
+         +Ingest_Throttled_IncrementsThrottledInDb`, `Stats_SurviveNewLim
+         +iterInstance`.                                                 
+      20 
+      21  ## Where I disagreed with Claude
+      22 
+
+⏺ I logged both decisions in NOTES.md.
+
+  This partly cuts against what we decided earlier. We rejected a DB-backed
+  limiter because it adds a DB write per request, and each 429 now costs one
+  write. That is a real cost. A supplier flooding at 10,000 requests per second
+  would produce 10,000 SQLite writes per second, and SQLite has a single writer.
+  I'm not reopening the decision. It is fine at exercise scale, so I added it
+  to the notes as a known limitation. Batching the throttle counter in memory
+  and flushing it periodically would fix it later.
+
+  The next question is what /stats returns for a supplier it has never seen.
+
+  Scenario: GET /api/reservations/stats/ACME is called, and ACME has never sent
+  a request. A typo like ACMEE has the same problem, because the service can't
+  tell a typo from a supplier that is new.
+
+  - A. 200 with all counters at 0.
+    - Pros: simple, and it needs no list of known suppliers.
+    - Cons: a typo is indistinguishable from a quiet supplier.
+  - B. 404 Not Found with ProblemDetails.
+    - Pros: it makes clear that no data exists for this supplier.
+    - Cons: a supplier that is registered but hasn't sent anything yet looks
+      like it doesn't exist. Clients must treat 404 as normal.
+  - C. 200 with zeros, but only if the supplierId is well-formed.
+    - Pros: it rejects blank values like " " with 400.
+    - Cons: it is the same as A for unknown suppliers.
+
+  I recommend A. There is no supplier registry in this service, so it can't say
+  whether a supplier is "unknown". All zeros is the accurate answer for "nothing
+  has been recorded".
+
+  Which response do you want for a supplier with no stats?
+
+✻ Churned for 11s · done 1:26 PM
+
+❯ c, add a test for this too                                                    
+
+⏺ Update(NOTES.md)
+  ⎿  Added 1 line
+      17  - **Pipeline order**: throttle first, then validate, then upser
+          t. Throttling applies only when `supplierId` is present and wel
+          l-formed in the body; unparsable JSON or a missing/blank `suppl
+          ierId` gets a plain `400` and is never throttled (known hole).
+          Why: user: counts junk with a valid supplierId as requests, per
+           the spec; in production supplierId would come from a header so
+           the limiter wouldn't depend on the body. Rejected: validate fi
+          rst (malformed flood bypasses the limit); always throttle (no k
+          ey without supplierId). Consequence: requests that later fail v
+          alidation with `400` still count toward the supplier's quota (i
+          mplied by throttle-before-validate; to be confirmed). Test: `In
+          gest_MalformedBodyWithoutSupplierId_Returns400AndIsNotThrottled
+          `, `Ingest_InvalidBodiesWithValidSupplier_CountTowardQuota`.
+      18  - **Stats counters**: per-supplier counters, one per status: `c
+          reated`, `updated`, `unchanged`, `stale`, `conflict`, `invalid`
+          , `throttled`; headline `ingested` = `created + updated`. Why:
+          user: full breakdown makes dedup logic visible and testable. Re
+          jected: only two counters; counting every non-throttled request
+           as ingested.
+      19  - **Stats storage**: counters live in the DB (not memory). For
+          processed requests the counter increment is in the same transac
+          tion as the reservation upsert, so the stats can never disagree
+           with the data. Each `429` increments `throttled` in the DB, in
+           its own write, even though the throttle decision itself is mad
+          e in memory. `invalid` (400 with a valid supplierId) is also a
+          DB increment, separate write. Why: user: stats must survive res
+          tarts and be atomic with the write. Rejected: in-memory stats (
+          lost on restart). Tests: `Ingest_Created_IncrementsCreatedAtomi
+          callyWithUpsert` (e.g. failed upsert rolls back the counter), `
+          Ingest_Throttled_IncrementsThrottledInDb`, `Stats_SurviveNewLim
+          iterInstance`.
+      20 +- **Stats for unknown supplier**: `GET /stats/{supplierId}` ret
+         +urns `200` with all counters at 0 for a well-formed supplierId 
+         +that has no recorded data; a blank/whitespace supplierId return
+         +s `400` ProblemDetails. Why: user: no supplier registry, so zer
+         +os is the accurate answer; blank ids are still invalid input. R
+         +ejected: 404 (a quiet or new supplier would look nonexistent). 
+         +Tests: `Stats_UnknownSupplier_Returns200WithAllZeros`, `Stats_B
+         +lankSupplierId_Returns400`.                                    
+      21 
+      22  ## Where I disagreed with Claude
+      23 
+
+⏺ Update(NOTES.md)
+  ⎿  Added 1 line
+      24  ## Later / out of scope
+      25 
+      26  - Rate limit state is lost on restart and not shared across mul
+          tiple instances.
+      27 +- Each `429` costs one DB write (throttled counter); a flood wo
+         +uld hit SQLite's single-writer limit. Fix later by batching the
+         + throttled counter in memory and flushing periodically.        
+      28  - Requests with unparsable JSON or no `supplierId` in the body
+          are not throttled; in production the supplierId would come from
+           a header.
+
+⏺ I logged it with two tests: Stats_UnknownSupplier_Returns200WithAllZeros and
+  Stats_BlankSupplierId_Returns400. I also added the cost of one DB write per
+  429 to "Later / out of scope".
+
+  The next question is concurrency on the same reservation.
+
+  Scenario: the same supplier's retry logic fires twice at once, so two
+  identical created requests for (ACME, R1) arrive within milliseconds. Both
+  would try to insert.
+
+  With an atomic INSERT ... ON CONFLICT DO UPDATE ... WHERE, the database
+  settles the race. One request gets created and the other gets unchanged. The
+  open point is what each request is told and what the counters show.
+
+  - A. The loser gets unchanged, and only the winner increments created.
+    - Pros: this is correct from the database's point of view, because exactly
+      one row was written. The stats stay honest, and no request fails.
+    - Cons: the winner and the loser both receive 200/201 for what is the same
+      request, so ordering depends on timing. This is acceptable.
+  - B. The loser gets 409.
+    - Pros: the race is visible to the client.
+    - Cons: this contradicts the earlier decision. 409 is reserved for equal
+      timestamps with different details, and an identical duplicate would get a
+      conflict.
+  - C. Serialise per (supplierId, reservationId) with an in-process lock, so the
+    second request waits and then sees the first one's row.
+    - Pros: the results are deterministic and look sequential.
+    - Cons: it adds a lock and is not needed when the database already
+      guarantees atomicity. It also wouldn't work across instances.
+
+  I recommend A. It follows from decisions you have already made: identical
+  details mean unchanged, and the transaction makes the stats atomic. The test
+  would fire N identical requests in parallel and assert exactly one created,
+  N-1 unchanged, and created = 1 in the stats.
+
+  Do you agree that the loser gets unchanged? Also, should that parallel test be
+  required for sign-off?
+
+✻ Cogitated for 10s · done 1:33 PM
+
+❯ a, its what we decided earlier alread. making sure - the unchanged stat       
+  should be increased for the loser request, and created =1 for the winning     
+  one. and yes make the parallel test required                                  
+
+⏺ Update(NOTES.md)
+  ⎿  Added 1 line
+      18  - **Stats counters**: per-supplier counters, one per status: `c
+          reated`, `updated`, `unchanged`, `stale`, `conflict`, `invalid`
+          , `throttled`; headline `ingested` = `created + updated`. Why:
+          user: full breakdown makes dedup logic visible and testable. Re
+          jected: only two counters; counting every non-throttled request
+           as ingested.
+      19  - **Stats storage**: counters live in the DB (not memory). For
+          processed requests the counter increment is in the same transac
+          tion as the reservation upsert, so the stats can never disagree
+           with the data. Each `429` increments `throttled` in the DB, in
+           its own write, even though the throttle decision itself is mad
+          e in memory. `invalid` (400 with a valid supplierId) is also a
+          DB increment, separate write. Why: user: stats must survive res
+          tarts and be atomic with the write. Rejected: in-memory stats (
+          lost on restart). Tests: `Ingest_Created_IncrementsCreatedAtomi
+          callyWithUpsert` (e.g. failed upsert rolls back the counter), `
+          Ingest_Throttled_IncrementsThrottledInDb`, `Stats_SurviveNewLim
+          iterInstance`.
+      20  - **Stats for unknown supplier**: `GET /stats/{supplierId}` ret
+          urns `200` with all counters at 0 for a well-formed supplierId
+          that has no recorded data; a blank/whitespace supplierId return
+          s `400` ProblemDetails. Why: user: no supplier registry, so zer
+          os is the accurate answer; blank ids are still invalid input. R
+          ejected: 404 (a quiet or new supplier would look nonexistent).
+          Tests: `Stats_UnknownSupplier_Returns200WithAllZeros`, `Stats_B
+          lankSupplierId_Returns400`.
+      21 +- **Concurrent identical requests**: the atomic upsert (`ON CON
+         +FLICT ... DO UPDATE ... WHERE`) in a transaction with the stats
+         + increment settles the race. For N simultaneous identical reque
+         +sts for the same (supplierId, reservationId), exactly one wins 
+         +and returns `created` (201, `created` counter +1), and the othe
+         +r N-1 return `unchanged` (200, `unchanged` counter +1 each). No
+         + in-process lock. Why: follows from earlier decisions (identica
+         +l details = unchanged; stats atomic with the write); DB atomici
+         +ty is enough. Rejected: 409 for the loser (409 is reserved for 
+         +equal timestamp + different details); per-key lock (unneeded, n
+         +ot multi-instance safe). REQUIRED test (sign-off blocker): `Ing
+         +est_NIdenticalParallelRequests_OneCreatedRestUnchanged` asserts
+         + exactly 1 `created`, N-1 `unchanged`, 1 row in DB, and stats `
+         +created = 1`, `unchanged = N-1`.                               
+      22 
+      23  ## Where I disagreed with Claude
+      24 
+
+⏺ I logged it. The winner returns created and increments created to 1. Every
+  loser returns unchanged and increments unchanged by 1 each. The test is marked
+  as a required sign-off blocker:
+  Ingest_NIdenticalParallelRequests_OneCreatedRestUnchanged. It asserts 1
+  created, N-1 unchanged, one row in the DB, and the matching stats.
+
+  Next is the rate limit when requests are made at the same time.
+
+  Scenario: a supplier has sent 99 requests in the window. Ten more arrive at
+  once. The limiter checks the count, sees 99, and lets each one through if the
+  check and the record are separate steps. All 10 pass and the supplier has made
+  109 requests, so the check-then-act race breaks the limit.
+
+  You already chose in-memory state with a lock per supplier. The open point is
+  what the lock covers.
+
+  - A. The check and the record happen in one critical section.
+    - The limiter takes the supplier's lock, drops timestamps older than 60s,
+      rejects if the count is 100 or more, otherwise records the timestamp, then
+      releases.
+    - Pros: exactly 100 get through, so the limit is exact.
+    - Cons: it is a short lock per supplier, but it is a lock.
+  - B. Lock-free with an atomic counter.
+    - Pros: no lock.
+    - Cons: it is hard to get the rolling-window cleanup right without a lock,
+      and an approximate count breaks the boundary tests.
+  - C. Record the request after processing finishes, instead of before.
+    - Pros: only successful requests would count.
+    - Cons: the check and the record are separated again, which re-opens the
+      race. It also contradicts the earlier rule that a request that fails
+      validation still counts.
+
+  I recommend A. It is the only one that keeps "exactly 100" true under load,
+  and the lock is held only for in-memory list operations, not for DB writes.
+
+  The test would send 150 parallel requests from one supplier and assert exactly
+  100 pass the limiter and 50 get 429. Which option do you want, and should
+  that test be a sign-off blocker too?
+
+✻ Worked for 10s · done 1:41 PM
+
+❯ a, we already covered this question. and yes put this test                    
+
+⏺ Update(NOTES.md)
+  ⎿  Added 1 line
+      19  - **Stats storage**: counters live in the DB (not memory). For
+          processed requests the counter increment is in the same transac
+          tion as the reservation upsert, so the stats can never disagree
+           with the data. Each `429` increments `throttled` in the DB, in
+           its own write, even though the throttle decision itself is mad
+          e in memory. `invalid` (400 with a valid supplierId) is also a
+          DB increment, separate write. Why: user: stats must survive res
+          tarts and be atomic with the write. Rejected: in-memory stats (
+          lost on restart). Tests: `Ingest_Created_IncrementsCreatedAtomi
+          callyWithUpsert` (e.g. failed upsert rolls back the counter), `
+          Ingest_Throttled_IncrementsThrottledInDb`, `Stats_SurviveNewLim
+          iterInstance`.
+      20  - **Stats for unknown supplier**: `GET /stats/{supplierId}` ret
+          urns `200` with all counters at 0 for a well-formed supplierId
+          that has no recorded data; a blank/whitespace supplierId return
+          s `400` ProblemDetails. Why: user: no supplier registry, so zer
+          os is the accurate answer; blank ids are still invalid input. R
+          ejected: 404 (a quiet or new supplier would look nonexistent).
+          Tests: `Stats_UnknownSupplier_Returns200WithAllZeros`, `Stats_B
+          lankSupplierId_Returns400`.
+      21  - **Concurrent identical requests**: the atomic upsert (`ON CON
+          FLICT ... DO UPDATE ... WHERE`) in a transaction with the stats
+           increment settles the race. For N simultaneous identical reque
+          sts for the same (supplierId, reservationId), exactly one wins
+          and returns `created` (201, `created` counter +1), and the othe
+          r N-1 return `unchanged` (200, `unchanged` counter +1 each). No
+           in-process lock. Why: follows from earlier decisions (identica
+          l details = unchanged; stats atomic with the write); DB atomici
+          ty is enough. Rejected: 409 for the loser (409 is reserved for
+          equal timestamp + different details); per-key lock (unneeded, n
+          ot multi-instance safe). REQUIRED test (sign-off blocker): `Ing
+          est_NIdenticalParallelRequests_OneCreatedRestUnchanged` asserts
+           exactly 1 `created`, N-1 `unchanged`, 1 row in DB, and stats `
+          created = 1`, `unchanged = N-1`.
+      22 +- **Rate limiter concurrency**: the limiter's check and record 
+         +happen in one critical section under a per-supplier lock: prune
+         + timestamps older than 60s, reject if count >= 100, otherwise r
+         +ecord the timestamp. The lock covers only in-memory operations,
+         + never DB writes. Why: user: already covered by the in-memory-w
+         +ith-lock decision; this keeps "exactly 100" true under parallel
+         + load. Rejected: lock-free counter (approximate window), record
+         +ing after processing (re-opens the race). REQUIRED test (sign-o
+         +ff blocker): `Ingest_150ParallelRequestsFromOneSupplier_Exactly
+         +100PassAnd50Throttled`.                                        
+      23 
+      24  ## Where I disagreed with Claude
+      25 
+
+⏺ I logged it, and the 150-parallel test is a second sign-off blocker. I should
+  have seen that this question was already covered by the in-memory-with-lock
+  decision, so I shouldn't have asked it again.
+
+  I have no more consequential questions. Here are the decisions, each with the
+  test that will prove it.
+
+  1. Identity and DB: a reservation is keyed by (supplierId, reservationId), and
+     storage is SQLite with an atomic upsert.
+     - Ingest_SameReservationIdDifferentSupplier_AreDistinctReservations
+  2. Ordering: the latest updatedAtUtc wins, and older updates are ignored with
+     200 stale.
+     - Ingest_OlderTimestamp_Returns200StaleAndKeepsNewer
+  3. Equal timestamp with different details: the first write is kept and the
+     second gets 409.
+     - Ingest_SameTimestampDifferentDetails_Returns409AndKeepsFirst
+  4. Response contract: ingest outcomes share the body { status, reservationId, 
+     storedUpdatedAt }. created is 201, updated, unchanged and stale are 200,
+     and conflict is 409. Throttled (429 with Retry-After) and invalid (400)
+     return ProblemDetails.
+     - Ingest_New_Returns201Created, Ingest_Updated_Returns200Updated and
+       Ingest_Identical_Returns200Unchanged
+     - Ingest_Throttled_Returns429WithRetryAfterAndProblemDetails and
+       Ingest_InvalidBody_Returns400ProblemDetails
+  5. Validation: the required fields are non-blank, checkIn < checkOut, and
+     price >= 0. A past check-in is valid.
+     - Ingest_PastCheckIn_IsAccepted and
+       Ingest_CheckOutNotAfterCheckIn_Returns400
+  6. Rate limit: a rolling 60s window with 100 requests, kept in memory per
+     supplier. Throttled requests don't consume quota, and throttling runs
+     before validation.
+     - Ingest_InvalidBodiesWithValidSupplier_CountTowardQuota
+     - Ingest_MalformedBodyWithoutSupplierId_Returns400AndIsNotThrottled
+  7. Limiter race (required): the check and record run in one critical section
+     under a per-supplier lock.
+     - Ingest_150ParallelRequestsFromOneSupplier_Exactly100PassAnd50Throttled
+  8. Stats: one counter per status, and ingested = created + updated. Counters
+     are stored in the DB, updated in the same transaction as the upsert, and
+     each 429 is also a DB write.
+     - Ingest_Created_IncrementsCreatedAtomicallyWithUpsert and
+       Ingest_Throttled_IncrementsThrottledInDb
+  9. Unknown supplier stats: 200 with zeros for a well-formed id, and 400 for a
+     blank one.
+     - Stats_UnknownSupplier_Returns200WithAllZeros and
+       Stats_BlankSupplierId_Returns400
+  10. Identical parallel requests (required): one created and N-1 unchanged,
+      with stats to match.
+      - Ingest_NIdenticalParallelRequests_OneCreatedRestUnchanged
+
+  Two small details came up in my earlier explanations, but you haven't
+  confirmed them, so they aren't in the notes:
+
+  - Retry-After value: I'd compute it as the seconds until the oldest counted
+    request leaves the window.
+  - Clock: I'd inject TimeProvider, so the window tests don't need real sleeps.
+
+  If you're happy with both, I can log them and we can move on to building.
+
+✻ Cooked for 13s · done 1:49 PM
+
+❯ 1. i changed storedUpdatedAt to storedUpdatedAtUtc                            
+  2. same details not logged - including updtaedAt. request with newer          
+  timestamp with identical business fields is updated, not unchanged            
+  3. 500 returns problmdetails                                                  
+  4. i think price should be up to 3 decimals what do you think?                
+  5. add test that the 101st request gets 429 throttle and 60 sec window        
+  exactly                                                                       
+  6. retry after minimum 1 sec                                                  
+  7. the atomic upsert in #1 includes the calculation of the result             
+  (crated/updated/unchanged etc) and increment of the counter?                  
+
+  Read 1 file (ctrl+o to expand)
+
+⏺ Update(NOTES.md)
+  ⎿  Added 1 line, removed 1 line
+       9  - **Rate limit: do rejected requests count**: no, throttled req
+          uests do not consume window quota, so the supplier recovers as
+          soon as old accepted requests age out. Why: matches the spec's
+          "until the window clears". Rejected: counting rejected requests
+           (supplier that keeps retrying is locked out indefinitely).
+      10  - **Out-of-order updates**: an update is applied only if its `u
+          pdatedAtUtc` is newer than the stored one for (supplierId, rese
+          rvationId); older updates are ignored, so the latest `updatedAt
+          Utc` always wins regardless of arrival order. Why: user example
+          : 10:00 and 10:10 arrive, then a delayed 10:05 with a higher pr
+          ice must not overwrite the 10:10 one. Rejected: last-write-wins
+           by arrival (stale retry reverts data); excluding `updatedAtUtc
+          ` from the comparison (option C).
+      11  - **Equal `updatedAtUtc`, different details**: first write is k
+          ept, the second is rejected with `409 Conflict` and the stored
+          record is unchanged. Result depends on arrival order. Why: user
+          : simple, willing to live with arrival-order dependence. Reject
+          ed: ignore silently (hides the conflict), apply (arrival-order
+          overwrite). Test: `Ingest_SameTimestampDifferentDetails_Returns
+          409AndKeepsFirst` (also covers the identical-details-same-times
+          tamp case being "unchanged", not 409).
+      12 -- **Stale update response**: an update with `updatedAtUtc` olde
+         -r than the stored one is ignored (no write) and returns `200 OK
+         -` with body `{ "status": "stale", "reservationId": ..., "update
+         -dAt": ... }`. Why: a late retry is expected behaviour, not a co
+         -nflict; 409 would misrepresent it and 202 doesn't signal "ignor
+         -ed". Rejected: 409 Conflict, 202 Accepted. Test: `Ingest_OlderT
+         -imestamp_Returns200StaleAndKeepsNewer` (covers the 10:00 / 10:1
+         -0 / delayed 10:05 scenario).                                   
+      12 +- **Stale update response**: an update with `updatedAtUtc` olde
+         +r than the stored one is ignored (no write) and returns `200 OK
+         +` with body `{ "status": "stale", "reservationId": ..., "stored
+         +UpdatedAtUtc": ... }`. Why: a late retry is expected behaviour,
+         + not a conflict; 409 would misrepresent it and 202 doesn't sign
+         +al "ignored". Rejected: 409 Conflict, 202 Accepted. Test: `Inge
+         +st_OlderTimestamp_Returns200StaleAndKeepsNewer` (covers the 10:
+         +00 / 10:10 / delayed 10:05 scenario).                          
+      13  - **Ingest response contract**: there are 5 ingest outcomes, al
+          l with body `{ "status", "reservationId", "storedUpdatedAtUtc"
+          }` (`storedUpdatedAtUtc` = the timestamp currently stored, rena
+          med from `updatedAt` to avoid confusion with the request's `upd
+          atedAtUtc`): `created` = 201; `updated` / `unchanged` / `stale`
+           = 200; `conflict` = 409 (equal `updatedAtUtc`, different detai
+          ls; no extra detail field). Why: user: one shape for clients, `
+          status` is the single discriminator. Rejected: per-outcome body
+           shapes; status-only responses; ProblemDetails for 409 (two sha
+          pes for outcomes of one endpoint); extra `detail` field on conf
+          lict.
+      14  - **Rejections vs outcomes**: throttling (`429`, with `Retry-Af
+          ter` header) and validation failures (`400`) are rejections, no
+          t ingest outcomes, so they return ProblemDetails, not the inges
+          t body. Why: user: the service never processed the reservation,
+           so no status/storedUpdatedAtUtc exists to report. Rejected: in
+          gest body for 429/400.
+      15  - **Response tests**: `Ingest_New_Returns201Created`, `Ingest_U
+          pdated_Returns200Updated`, `Ingest_Identical_Returns200Unchange
+          d`, `Ingest_OlderTimestamp_Returns200StaleAndKeepsNewer`, `Inge
+          st_SameTimestampDifferentDetails_Returns409AndKeepsFirst`, `Ing
+          est_Throttled_Returns429WithRetryAfterAndProblemDetails`, `Inge
+          st_InvalidBody_Returns400ProblemDetails`.
+⏺ Update(NOTES.md)
+  ⎿  Added 1 line, removed 1 line
+       4 
+       5  - **Reservation identity**: a reservation is identified by the
+          composite key (supplierId, reservationId). The same reservation
+          Id from two different suppliers is two distinct reservations. W
+          hy: user decision. Rejected: reservationId alone (cross-supplie
+          r collisions/overwrites).
+       6 
+       7 -- **Database**: SQLite via Microsoft.Data.Sqlite + Dapper; upse
+         -rt with `ON CONFLICT(supplierId, reservationId)`. Why: user acc
+         -epted recommendation (cross-platform, no install, fresh DB per 
+         -test, atomic upsert). Rejected: LocalDB (Windows-only).        
+       7 +- **Database**: SQLite via Microsoft.Data.Sqlite + Dapper; uniq
+         +ue constraint on (supplierId, reservationId); each ingest runs 
+         +in one write transaction (see "Ingest transaction"). Why: user 
+         +accepted recommendation (cross-platform, no install, fresh DB p
+         +er test, one writer at a time makes the transaction safe). Reje
+         +cted: LocalDB (Windows-only).                                  
+       8  - **Rate limit state location**: in-memory (per-supplier, locke
+          d), not DB-backed. Why: user accepted recommendation (simplest,
+           fastest, scoped exercise). Rejected: DB-backed (extra write pe
+          r request, more complexity, throttled traffic still costs a DB
+          write). Consequence: state resets on restart and isn't shared a
+          cross instances (see Later / out of scope).
+       9  - **Rate limit: do rejected requests count**: no, throttled req
+          uests do not consume window quota, so the supplier recovers as
+          soon as old accepted requests age out. Why: matches the spec's
+          "until the window clears". Rejected: counting rejected requests
+           (supplier that keeps retrying is locked out indefinitely).
+      10  - **Out-of-order updates**: an update is applied only if its `u
+          pdatedAtUtc` is newer than the stored one for (supplierId, rese
+          rvationId); older updates are ignored, so the latest `updatedAt
+          Utc` always wins regardless of arrival order. Why: user example
+          : 10:00 and 10:10 arrive, then a delayed 10:05 with a higher pr
+          ice must not overwrite the 10:10 one. Rejected: last-write-wins
+           by arrival (stale retry reverts data); excluding `updatedAtUtc
+          ` from the comparison (option C).
+
+⏺ Update(NOTES.md)
+  ⎿  Added 1 line, removed 1 line
+      18  - **Stats counters**: per-supplier counters, one per status: `c
+          reated`, `updated`, `unchanged`, `stale`, `conflict`, `invalid`
+          , `throttled`; headline `ingested` = `created + updated`. Why:
+          user: full breakdown makes dedup logic visible and testable. Re
+          jected: only two counters; counting every non-throttled request
+           as ingested.
+      19  - **Stats storage**: counters live in the DB (not memory). For
+          processed requests the counter increment is in the same transac
+          tion as the reservation upsert, so the stats can never disagree
+           with the data. Each `429` increments `throttled` in the DB, in
+           its own write, even though the throttle decision itself is mad
+          e in memory. `invalid` (400 with a valid supplierId) is also a
+          DB increment, separate write. Why: user: stats must survive res
+          tarts and be atomic with the write. Rejected: in-memory stats (
+          lost on restart). Tests: `Ingest_Created_IncrementsCreatedAtomi
+          callyWithUpsert` (e.g. failed upsert rolls back the counter), `
+          Ingest_Throttled_IncrementsThrottledInDb`, `Stats_SurviveNewLim
+          iterInstance`.
+      20  - **Stats for unknown supplier**: `GET /stats/{supplierId}` ret
+          urns `200` with all counters at 0 for a well-formed supplierId
+          that has no recorded data; a blank/whitespace supplierId return
+          s `400` ProblemDetails. Why: user: no supplier registry, so zer
+          os is the accurate answer; blank ids are still invalid input. R
+          ejected: 404 (a quiet or new supplier would look nonexistent).
+          Tests: `Stats_UnknownSupplier_Returns200WithAllZeros`, `Stats_B
+          lankSupplierId_Returns400`.
+      21 -- **Concurrent identical requests**: the atomic upsert (`ON CON
+         -FLICT ... DO UPDATE ... WHERE`) in a transaction with the stats
+         - increment settles the race. For N simultaneous identical reque
+         -sts for the same (supplierId, reservationId), exactly one wins 
+         -and returns `created` (201, `created` counter +1), and the othe
+         -r N-1 return `unchanged` (200, `unchanged` counter +1 each). No
+         - in-process lock. Why: follows from earlier decisions (identica
+         -l details = unchanged; stats atomic with the write); DB atomici
+         -ty is enough. Rejected: 409 for the loser (409 is reserved for 
+         -equal timestamp + different details); per-key lock (unneeded, n
+         -ot multi-instance safe). REQUIRED test (sign-off blocker): `Ing
+         -est_NIdenticalParallelRequests_OneCreatedRestUnchanged` asserts
+         - exactly 1 `created`, N-1 `unchanged`, 1 row in DB, and stats `
+         -created = 1`, `unchanged = N-1`.                               
+      21 +- **Concurrent identical requests**: the ingest transaction (se
+         +e "Ingest transaction") settles the race. For N simultaneous id
+         +entical requests for the same (supplierId, reservationId), exac
+         +tly one wins and returns `created` (201, `created` counter +1),
+         + and the other N-1 return `unchanged` (200, `unchanged` counter
+         + +1 each). No in-process lock. Why: follows from earlier decisi
+         +ons (identical details = unchanged; stats atomic with the write
+         +); DB atomicity is enough. Rejected: 409 for the loser (409 is 
+         +reserved for equal timestamp + different details); per-key lock
+         + (unneeded, not multi-instance safe). REQUIRED test (sign-off b
+         +locker): `Ingest_NIdenticalParallelRequests_OneCreatedRestUncha
+         +nged` asserts exactly 1 `created`, N-1 `unchanged`, 1 row in DB
+         +, and stats `created = 1`, `unchanged = N-1`.                  
+      22  - **Rate limiter concurrency**: the limiter's check and record
+          happen in one critical section under a per-supplier lock: prune
+           timestamps older than 60s, reject if count >= 100, otherwise r
+          ecord the timestamp. The lock covers only in-memory operations,
+           never DB writes. Why: user: already covered by the in-memory-w
+          ith-lock decision; this keeps "exactly 100" true under parallel
+           load. Rejected: lock-free counter (approximate window), record
+          ing after processing (re-opens the race). REQUIRED test (sign-o
+          ff blocker): `Ingest_150ParallelRequestsFromOneSupplier_Exactly
+          100PassAnd50Throttled`.
+      23 
+      24  ## Where I disagreed with Claude
+
+⏺ Update(NOTES.md)
+  ⎿  Added 6 lines
+      20  - **Stats for unknown supplier**: `GET /stats/{supplierId}` ret
+          urns `200` with all counters at 0 for a well-formed supplierId
+          that has no recorded data; a blank/whitespace supplierId return
+          s `400` ProblemDetails. Why: user: no supplier registry, so zer
+          os is the accurate answer; blank ids are still invalid input. R
+          ejected: 404 (a quiet or new supplier would look nonexistent).
+          Tests: `Stats_UnknownSupplier_Returns200WithAllZeros`, `Stats_B
+          lankSupplierId_Returns400`.
+      21  - **Concurrent identical requests**: the ingest transaction (se
+          e "Ingest transaction") settles the race. For N simultaneous id
+          entical requests for the same (supplierId, reservationId), exac
+          tly one wins and returns `created` (201, `created` counter +1),
+           and the other N-1 return `unchanged` (200, `unchanged` counter
+           +1 each). No in-process lock. Why: follows from earlier decisi
+          ons (identical details = unchanged; stats atomic with the write
+          ); DB atomicity is enough. Rejected: 409 for the loser (409 is
+          reserved for equal timestamp + different details); per-key lock
+           (unneeded, not multi-instance safe). REQUIRED test (sign-off b
+          locker): `Ingest_NIdenticalParallelRequests_OneCreatedRestUncha
+          nged` asserts exactly 1 `created`, N-1 `unchanged`, 1 row in DB
+          , and stats `created = 1`, `unchanged = N-1`.
+      22  - **Rate limiter concurrency**: the limiter's check and record
+          happen in one critical section under a per-supplier lock: prune
+           timestamps older than 60s, reject if count >= 100, otherwise r
+          ecord the timestamp. The lock covers only in-memory operations,
+           never DB writes. Why: user: already covered by the in-memory-w
+          ith-lock decision; this keeps "exactly 100" true under parallel
+           load. Rejected: lock-free counter (approximate window), record
+          ing after processing (re-opens the race). REQUIRED test (sign-o
+          ff blocker): `Ingest_150ParallelRequestsFromOneSupplier_Exactly
+          100PassAnd50Throttled`.
+      23 +- **"Same details" definition**: all fields are compared, inclu
+         +ding `updatedAtUtc`. Identical in every field = `unchanged` (no
+         + write). A NEWER `updatedAtUtc` with identical business fields 
+         +(roomId, checkIn, checkOut, price) is `updated`: the row is wri
+         +tten and the stored timestamp advances. Why: user: the stored `
+         +updatedAtUtc` must reflect the latest supplier message. Rejecte
+         +d: excluding `updatedAtUtc` from the comparison. Tests: `Ingest
+         +_NewerTimestampSameBusinessFields_Returns200UpdatedAndAdvancesT
+         +imestamp`, `Ingest_IdenticalIncludingTimestamp_Returns200Unchan
+         +ged`.                                                          
+      24 +- **Ingest transaction**: one SQLite write transaction per proc
+         +essed request (`BEGIN IMMEDIATE`, taking the write lock up fron
+         +t): `INSERT ... ON CONFLICT DO NOTHING` (1 row = `created`); ot
+         +herwise read the stored row, decide `unchanged` / `stale` / `co
+         +nflict` / `updated` in C# by comparing `updatedAtUtc` and field
+         +s, `UPDATE` only for `updated`; then increment the matching sta
+         +ts counter (`INSERT ... ON CONFLICT DO UPDATE SET col = col + 1
+         +`); commit. The outcome is computed in application code inside 
+         +the transaction, not in a single SQL statement. Why: one SQL st
+         +atement cannot distinguish created/updated/unchanged/stale/conf
+         +lict; the write lock makes read-decide-write race-free across c
+         +onnections. Rejected: a single upsert statement that returns th
+         +e outcome; read-then-write without an up-front write lock (race
+         +s).                                                            
+      25 +- **Unhandled errors (500)**: unexpected exceptions return `500
+         +` with ProblemDetails (no stack trace or internal detail in the
+         + body). If the ingest transaction fails it rolls back, so neith
+         +er the reservation nor the stats change. Why: user. Rejected: d
+         +efault framework error body. Test: `Ingest_UnexpectedException_
+         +Returns500ProblemDetailsAndRollsBack`.                         
+      26 +- **Price precision**: up to 3 decimal places. Why: user (cover
+         +s 3-decimal currencies). Open: whether more than 3 decimals is 
+         +rejected with 400 or rounded, and how it is stored (SQLite has 
+         +no decimal type; floats make the equality check unreliable).   
+      27 +- **Rate limit boundary tests**: the 101st request within the w
+         +indow gets `429`; the window is exactly 60 seconds, tested with
+         + a fake clock (`TimeProvider`). Why: user. Tests: `Ingest_101st
+         +RequestWithin60s_Returns429`, `Ingest_RequestJustBefore60sBound
+         +ary_StillThrottled`, `Ingest_RequestAfter60sBoundary_Passes`. O
+         +pen: whether a request exactly 60.000s old still counts.       
+      28 +- **Retry-After**: seconds until the oldest counted request lea
+         +ves the window, rounded up, with a minimum of 1. Why: user: nev
+         +er send `Retry-After: 0`. Test: `Ingest_Throttled_RetryAfterIsA
+         +tLeast1Second`.                                                
+      29 
+      30  ## Where I disagreed with Claude
+      31 
+
+⏺ I logged all seven points in NOTES.md. Two things are still open, and the
+  answer to your #7 means I had to correct something I said earlier.
+
+  Your #7: no, a single upsert can't do all of that. I overstated this earlier.
+  One INSERT ... ON CONFLICT DO UPDATE statement can't tell created, updated,
+  unchanged, stale and conflict apart. The atomic unit is the transaction, not
+  one statement:
+
+  1. Start the transaction with BEGIN IMMEDIATE, which takes the write lock up
+     front.
+  2. Run INSERT ... ON CONFLICT DO NOTHING. One row inserted means created.
+  3. Otherwise read the stored row and work out unchanged, stale, conflict or
+     updated in C#. Run an UPDATE only for updated.
+  4. Increment the counter with INSERT ... ON CONFLICT DO UPDATE SET col = col +
+     1.
+  5. Commit.
+
+  The write lock is what makes the parallel test safe. I fixed the two earlier
+  entries that implied a single statement.
+
+  Your #4: I agree on 3 decimals. Some currencies, such as KWD and BHD, use 3
+  decimals. The catch is storage. SQLite has no decimal type, so a REAL column
+  would make the "same details" price comparison unreliable. I'd use decimal in
+  C# and store the price as integer thousandths. I'd also reject more than 3
+  decimals with 400 rather than round it, because silent rounding would change
+  what the supplier sent. That reject-or-round choice is logged as open, not
+  decided.
+
+  The other items:
+
+  - #1: I renamed storedUpdatedAtUtc everywhere. One older entry still said
+    updatedAt, and it's fixed.
+  - #2: all fields count, including updatedAtUtc. A newer timestamp with
+    identical business fields is updated.
+  - #3: 500 returns ProblemDetails with no internals in the body. The
+    transaction rolls back, so neither the reservation nor the stats change.
+  - #5: I logged three tests: Ingest_101stRequestWithin60s_Returns429,
+    Ingest_RequestJustBefore60sBoundary_StillThrottled and
+    Ingest_RequestAfter60sBoundary_Passes. They need an injected TimeProvider so
+    the tests can control the clock. I treated that as implied by your "exactly
+    60 sec" and logged it. Say so if you don't want it.
+  - #6: Retry-After is the seconds until the oldest counted request leaves the
+    window, rounded up, with a minimum of 1.
+
+  Question: a supplier's 100th request was made at 10:00:00.000. Its 101st
+  request arrives at exactly 10:01:00.000, when the first request is exactly
+  60.000s old. Does the first request still count toward the 100?
+
+  - A. No: a request expires at 60.000s, so the 101st passes.
+    - Pros: a request counts only while its age is strictly under 60s.
+    - Cons: a client that waits exactly Retry-After seconds will pass.
+  - B. Yes: it counts until it is strictly older than 60s, so the 101st gets 
+    429.
+    - Pros: this is the strictest reading of "within a 60-second window".
+    - Cons: a client that waits exactly Retry-After seconds will still be
+      throttled, which is a poor experience.
+
+  I recommend A. It makes Retry-After honest: waiting that long really does let
+  the request through. Which one do you want?
+
+✻ Baked for 40s · done 2:14 PM
+
+❯ A                                                                             
+  and for price - reject over 3 decimals with 400                               
+
+⏺ Update(NOTES.md)
+  ⎿  Added 1 line, removed 1 line
+      23  - **"Same details" definition**: all fields are compared, inclu
+          ding `updatedAtUtc`. Identical in every field = `unchanged` (no
+           write). A NEWER `updatedAtUtc` with identical business fields
+          (roomId, checkIn, checkOut, price) is `updated`: the row is wri
+          tten and the stored timestamp advances. Why: user: the stored `
+          updatedAtUtc` must reflect the latest supplier message. Rejecte
+          d: excluding `updatedAtUtc` from the comparison. Tests: `Ingest
+          _NewerTimestampSameBusinessFields_Returns200UpdatedAndAdvancesT
+          imestamp`, `Ingest_IdenticalIncludingTimestamp_Returns200Unchan
+          ged`.
+      24  - **Ingest transaction**: one SQLite write transaction per proc
+          essed request (`BEGIN IMMEDIATE`, taking the write lock up fron
+          t): `INSERT ... ON CONFLICT DO NOTHING` (1 row = `created`); ot
+          herwise read the stored row, decide `unchanged` / `stale` / `co
+          nflict` / `updated` in C# by comparing `updatedAtUtc` and field
+          s, `UPDATE` only for `updated`; then increment the matching sta
+          ts counter (`INSERT ... ON CONFLICT DO UPDATE SET col = col + 1
+          `); commit. The outcome is computed in application code inside
+          the transaction, not in a single SQL statement. Why: one SQL st
+          atement cannot distinguish created/updated/unchanged/stale/conf
+          lict; the write lock makes read-decide-write race-free across c
+          onnections. Rejected: a single upsert statement that returns th
+          e outcome; read-then-write without an up-front write lock (race
+          s).
+      25  - **Unhandled errors (500)**: unexpected exceptions return `500
+          ` with ProblemDetails (no stack trace or internal detail in the
+           body). If the ingest transaction fails it rolls back, so neith
+          er the reservation nor the stats change. Why: user. Rejected: d
+          efault framework error body. Test: `Ingest_UnexpectedException_
+          Returns500ProblemDetailsAndRollsBack`.
+      26 -- **Price precision**: up to 3 decimal places. Why: user (cover
+         -s 3-decimal currencies). Open: whether more than 3 decimals is 
+         -rejected with 400 or rounded, and how it is stored (SQLite has 
+         -no decimal type; floats make the equality check unreliable).   
+      26 +- **Price precision**: up to 3 decimal places. More than 3 deci
+         +mals is rejected with `400` ProblemDetails, never rounded. Stor
+         +ed as integer thousandths (C# `decimal` in code; SQLite has no 
+         +decimal type and floats make the "same details" equality check 
+         +unreliable). Why: user (covers 3-decimal currencies; silent rou
+         +nding would change what the supplier sent). Rejected: rounding;
+         + REAL storage. Tests: `Ingest_PriceWithMoreThan3Decimals_Return
+         +s400`, `Ingest_PriceWith3Decimals_RoundTripsExactly`.          
+      27  - **Rate limit boundary tests**: the 101st request within the w
+          indow gets `429`; the window is exactly 60 seconds, tested with
+           a fake clock (`TimeProvider`). Why: user. Tests: `Ingest_101st
+          RequestWithin60s_Returns429`, `Ingest_RequestJustBefore60sBound
+          ary_StillThrottled`, `Ingest_RequestAfter60sBoundary_Passes`. O
+          pen: whether a request exactly 60.000s old still counts.
+      28  - **Retry-After**: seconds until the oldest counted request lea
+          ves the window, rounded up, with a minimum of 1. Why: user: nev
+          er send `Retry-After: 0`. Test: `Ingest_Throttled_RetryAfterIsA
+          tLeast1Second`.
+      29 
+
+⏺ Update(NOTES.md)
+  ⎿  Added 1 line, removed 1 line
+      24  - **Ingest transaction**: one SQLite write transaction per proc
+          essed request (`BEGIN IMMEDIATE`, taking the write lock up fron
+          t): `INSERT ... ON CONFLICT DO NOTHING` (1 row = `created`); ot
+          herwise read the stored row, decide `unchanged` / `stale` / `co
+          nflict` / `updated` in C# by comparing `updatedAtUtc` and field
+          s, `UPDATE` only for `updated`; then increment the matching sta
+          ts counter (`INSERT ... ON CONFLICT DO UPDATE SET col = col + 1
+          `); commit. The outcome is computed in application code inside
+          the transaction, not in a single SQL statement. Why: one SQL st
+          atement cannot distinguish created/updated/unchanged/stale/conf
+          lict; the write lock makes read-decide-write race-free across c
+          onnections. Rejected: a single upsert statement that returns th
+          e outcome; read-then-write without an up-front write lock (race
+          s).
+      25  - **Unhandled errors (500)**: unexpected exceptions return `500
+          ` with ProblemDetails (no stack trace or internal detail in the
+           body). If the ingest transaction fails it rolls back, so neith
+          er the reservation nor the stats change. Why: user. Rejected: d
+          efault framework error body. Test: `Ingest_UnexpectedException_
+          Returns500ProblemDetailsAndRollsBack`.
+      26  - **Price precision**: up to 3 decimal places. More than 3 deci
+          mals is rejected with `400` ProblemDetails, never rounded. Stor
+          ed as integer thousandths (C# `decimal` in code; SQLite has no
+          decimal type and floats make the "same details" equality check
+          unreliable). Why: user (covers 3-decimal currencies; silent rou
+          nding would change what the supplier sent). Rejected: rounding;
+           REAL storage. Tests: `Ingest_PriceWithMoreThan3Decimals_Return
+          s400`, `Ingest_PriceWith3Decimals_RoundTripsExactly`.
+      27 -- **Rate limit boundary tests**: the 101st request within the w
+         -indow gets `429`; the window is exactly 60 seconds, tested with
+         - a fake clock (`TimeProvider`). Why: user. Tests: `Ingest_101st
+         -RequestWithin60s_Returns429`, `Ingest_RequestJustBefore60sBound
+         -ary_StillThrottled`, `Ingest_RequestAfter60sBoundary_Passes`. O
+         -pen: whether a request exactly 60.000s old still counts.       
+      27 +- **Rate limit boundary tests**: the 101st request within the w
+         +indow gets `429`; the window is exactly 60 seconds, tested with
+         + a fake clock (`TimeProvider`). Why: user. Tests: `Ingest_101st
+         +RequestWithin60s_Returns429`, `Ingest_RequestJustBefore60sBound
+         +ary_StillThrottled`, `Ingest_RequestAfter60sBoundary_Passes`. A
+         + request expires at exactly 60.000s (counts only while age < 60
+         +s), so a request arriving exactly 60.000s after the oldest coun
+         +ted one passes, and a client that waits `Retry-After` seconds g
+         +ets through. Rejected: counting until strictly older than 60s (
+         +a client waiting exactly `Retry-After` would still be throttled
+         +). Test: `Ingest_RequestAtExactly60sBoundary_Passes`.          
+      28  - **Retry-After**: seconds until the oldest counted request lea
+          ves the window, rounded up, with a minimum of 1. Why: user: nev
+          er send `Retry-After: 0`. Test: `Ingest_Throttled_RetryAfterIsA
+          tLeast1Second`.
+      29 
+      30  ## Where I disagreed with Claude
+
+⏺ I logged both decisions in NOTES.md.
+
+  - Boundary: a request expires at exactly 60.000s, so one that arrives exactly
+    60s after the oldest counted request passes. I added the test
+    Ingest_RequestAtExactly60sBoundary_Passes, and
+    Ingest_RequestJustBefore60sBoundary_StillThrottled covers the other side.
+  - Price: more than 3 decimals returns 400. The price is stored as integer
+    thousandths. The tests are Ingest_PriceWithMoreThan3Decimals_Returns400 and
+    Ingest_PriceWith3Decimals_RoundTripsExactly.
+
+  I have no more consequential questions. The only small default I haven't
+  confirmed is the injected TimeProvider, which I assumed and logged. Nothing
+  else is open, so we can move on to building.
+
+✻ Cooked for 7s · done 2:22 PM
+
+❯ what about the TimeProvider?                                                  
+
+⏺ TimeProvider is the .NET 8 built-in clock abstraction (System.TimeProvider).
+  Instead of calling DateTime.UtcNow directly, the limiter asks an injected
+  TimeProvider for the current time. In production that is TimeProvider.System,
+  which returns the real time. In tests it's a fake clock (FakeTimeProvider from
+  the Microsoft.Extensions.TimeProvider.Testing NuGet package) that I advance
+  by hand.
+
+  Why it matters here: the boundary tests depend on exact times. These are the
+  101st request, a request 59.999s later, and a request at exactly 60.000s. With
+  the real clock they would need Thread.Sleep(60000). That makes the suite
+  slow, and the exact-boundary test would be flaky, because you can't land on
+  exactly 60.000s with real sleeps. With the fake clock the test is instant and
+  deterministic. It sets the time to 10:00:00.000, sends 100 requests, advances
+  by exactly 60s, and asserts the next one passes.
+
+  Scope: only the limiter needs the clock. Validation has no clock dependency,
+  since a past check-in is valid, and updatedAtUtc comes from the supplier.
+
+  Alternatives:
+  - Real clock with sleeps: no extra dependency, but slow tests and no
+    exact-boundary test.
+  - Own IClock interface: works the same, but it reinvents what .NET 8 already
+    ships.
+
+  I assumed it and logged it, because the exact-boundary test can't be written
+  without it. I recommend keeping it. Do you want to keep TimeProvider?
+
+✻ Sautéed for 4s · done 2:23 PM
+
+❯ yes keep it. can you look over the convo and see where we disagreed?          
+
+⏺ Update(NOTES.md)
+  ⎿  Added 6 lines
+      29 
+      30  ## Where I disagreed with Claude
+      31 
+      32 +- **`now < checkIn` validation**: Claude leaned towards applyin
+         +g it on create only (option B) and asked which the user wanted.
+         + User chose to drop the `now` check entirely (option C): a past
+         + check-in is valid. Why: updates, corrections and backfills for
+         + reservations already in progress or finished must be accepted.
+      33 +- **Stats for unknown supplier**: Claude recommended `200` with
+         + zeros and no input check (option A). User chose `200` with zer
+         +os plus `400` for a blank supplierId (option C). Why: blank ids
+         + are still invalid input.                                      
+      34 +- **Claude was wrong: single atomic upsert**: Claude claimed a 
+         +single `INSERT ... ON CONFLICT DO UPDATE ... WHERE` plus `chang
+         +es()` could report created/updated/unchanged/stale/conflict. Us
+         +er questioned it, and it can't. Replaced by the "Ingest transac
+         +tion" decision.                                                
+      35 +- **Claude's miscounts and repeats**: Claude said there were 4 
+         +ingest outcomes (really 5, plus throttled and invalid as reject
+         +ions), left "same details" unspecified about `updatedAtUtc`, an
+         +d asked the rate limiter concurrency question that the in-memor
+         +y-with-lock decision had already answered. All corrected in the
+         + decisions above.                                              
+      36 +- **Process**: the user also split Claude's combined rate-limit
+         + option (state location plus whether rejected requests count) i
+         +nto two separate decisions.                                    
+      37 +                                                               
+      38  ## Later / out of scope
+      39 
+      40  - Rate limit state is lost on restart and not shared across mul
+          tiple instances.
+
+⏺ Update(NOTES.md)
+  ⎿  Added 1 line
+      25  - **Unhandled errors (500)**: unexpected exceptions return `500
+          ` with ProblemDetails (no stack trace or internal detail in the
+           body). If the ingest transaction fails it rolls back, so neith
+          er the reservation nor the stats change. Why: user. Rejected: d
+          efault framework error body. Test: `Ingest_UnexpectedException_
+          Returns500ProblemDetailsAndRollsBack`.
+      26  - **Price precision**: up to 3 decimal places. More than 3 deci
+          mals is rejected with `400` ProblemDetails, never rounded. Stor
+          ed as integer thousandths (C# `decimal` in code; SQLite has no
+          decimal type and floats make the "same details" equality check
+          unreliable). Why: user (covers 3-decimal currencies; silent rou
+          nding would change what the supplier sent). Rejected: rounding;
+           REAL storage. Tests: `Ingest_PriceWithMoreThan3Decimals_Return
+          s400`, `Ingest_PriceWith3Decimals_RoundTripsExactly`.
+      27  - **Rate limit boundary tests**: the 101st request within the w
+          indow gets `429`; the window is exactly 60 seconds, tested with
+           a fake clock (`TimeProvider`). Why: user. Tests: `Ingest_101st
+          RequestWithin60s_Returns429`, `Ingest_RequestJustBefore60sBound
+          ary_StillThrottled`, `Ingest_RequestAfter60sBoundary_Passes`. A
+           request expires at exactly 60.000s (counts only while age < 60
+          s), so a request arriving exactly 60.000s after the oldest coun
+          ted one passes, and a client that waits `Retry-After` seconds g
+          ets through. Rejected: counting until strictly older than 60s (
+          a client waiting exactly `Retry-After` would still be throttled
+          ). Test: `Ingest_RequestAtExactly60sBoundary_Passes`.
+      28 +- **Clock**: the limiter uses an injected `System.TimeProvider`
+         + (`TimeProvider.System` in production, `FakeTimeProvider` in te
+         +sts). Why: user confirmed; exact-boundary tests need a controll
+         +able clock, with no sleeps. Rejected: real clock with sleeps; c
+         +ustom `IClock`.                                                
+      29  - **Retry-After**: seconds until the oldest counted request lea
+          ves the window, rounded up, with a minimum of 1. Why: user: nev
+          er send `Retry-After: 0`. Test: `Ingest_Throttled_RetryAfterIsA
+          tLeast1Second`.
+      30 
+      31  ## Where I disagreed with Claude
+
+⏺ I went back over the conversation and logged the disagreements under "Where I
+  disagreed with Claude". You also confirmed TimeProvider, so I logged that as
+  its own decision.
+
+  Cases where you didn't take my recommendation:
+  - now < checkIn: I leaned towards checking it on create only, and you dropped
+    the check entirely. This is the clearest case.
+  - Unknown supplier stats: I recommended a plain 200 with zeros, and you added
+    400 for a blank id.
+
+  Cases where I was wrong or sloppy:
+  - Single atomic upsert: I claimed one statement could report every outcome. It
+    can't, and your #7 caught it.
+  - Outcome count: I said there were 4 outcomes when there are 5, and I left
+    updatedAtUtc out of "same details".
+  - Repeated question: I asked the limiter-concurrency question again after it
+    had already been decided.
+
+  Process: you split my combined rate-limit option into two separate decisions.
+
+  Everywhere else you agreed with my recommendation, often with refinements such
+  as the storedUpdatedAtUtc rename, ProblemDetails for 400 and 500, and the
+  Retry-After minimum of 1. I didn't count those as disagreements.
+
+✻ Crunched for 18s · done 2:28 PM
+
+❯ /export                                                                       
+  ⎿  Export cancelled
+
+❯ for Later add that we could monitor the rates and maybe adjust the rate       
+  limits (other than 100 per min)                                               
+
+  Searched for 1 pattern (ctrl+o to expand)
+
+⏺ Update(NOTES.md)
+  ⎿  Added 1 line, removed 1 line
+      41  - Rate limit state is lost on restart and not shared across mul
+          tiple instances.
+      42  - Each `429` costs one DB write (throttled counter); a flood wo
+          uld hit SQLite's single-writer limit. Fix later by batching the
+           throttled counter in memory and flushing periodically.
+      43  - Requests with unparsable JSON or no `supplierId` in the body
+          are not throttled; in production the supplierId would come from
+           a header.
+      44 --                                                              
+         \ No newline at end of file
+      44 +- Monitor request rates per supplier and consider adjusting the
+         + rate limit (the fixed 100 requests per 60s), for example per-s
+         +upplier limits driven by observed traffic. The limit is current
+         +ly a single fixed value.                                       
+         \ No newline at end of file
+
+⏺ I added it to "Later / out of scope". The new line says to monitor
+  per-supplier request rates and possibly adjust the limit, since it's currently
+  a fixed 100 per 60s. It also mentions per-supplier limits based on observed
+  traffic.
+
+  The section already ended with a dangling empty - bullet. I used that line for
+  the new entry, so nothing is left over.
+
+✻ Baked for 6s · done 2:33 PM
+
+❯ add a price test that 400, 400.0 and 400.00 are the same (2 unchanged)        
+
+  Searched for 1 pattern (ctrl+o to expand)
+
+⏺ Update(NOTES.md)
+  ⎿  Added 1 line, removed 1 line
+      23  - **"Same details" definition**: all fields are compared, inclu
+          ding `updatedAtUtc`. Identical in every field = `unchanged` (no
+           write). A NEWER `updatedAtUtc` with identical business fields
+          (roomId, checkIn, checkOut, price) is `updated`: the row is wri
+          tten and the stored timestamp advances. Why: user: the stored `
+          updatedAtUtc` must reflect the latest supplier message. Rejecte
+          d: excluding `updatedAtUtc` from the comparison. Tests: `Ingest
+          _NewerTimestampSameBusinessFields_Returns200UpdatedAndAdvancesT
+          imestamp`, `Ingest_IdenticalIncludingTimestamp_Returns200Unchan
+          ged`.
+      24  - **Ingest transaction**: one SQLite write transaction per proc
+          essed request (`BEGIN IMMEDIATE`, taking the write lock up fron
+          t): `INSERT ... ON CONFLICT DO NOTHING` (1 row = `created`); ot
+          herwise read the stored row, decide `unchanged` / `stale` / `co
+          nflict` / `updated` in C# by comparing `updatedAtUtc` and field
+          s, `UPDATE` only for `updated`; then increment the matching sta
+          ts counter (`INSERT ... ON CONFLICT DO UPDATE SET col = col + 1
+          `); commit. The outcome is computed in application code inside
+          the transaction, not in a single SQL statement. Why: one SQL st
+          atement cannot distinguish created/updated/unchanged/stale/conf
+          lict; the write lock makes read-decide-write race-free across c
+          onnections. Rejected: a single upsert statement that returns th
+          e outcome; read-then-write without an up-front write lock (race
+          s).
+      25  - **Unhandled errors (500)**: unexpected exceptions return `500
+          ` with ProblemDetails (no stack trace or internal detail in the
+           body). If the ingest transaction fails it rolls back, so neith
+          er the reservation nor the stats change. Why: user. Rejected: d
+          efault framework error body. Test: `Ingest_UnexpectedException_
+          Returns500ProblemDetailsAndRollsBack`.
+      26 -- **Price precision**: up to 3 decimal places. More than 3 deci
+         -mals is rejected with `400` ProblemDetails, never rounded. Stor
+         -ed as integer thousandths (C# `decimal` in code; SQLite has no 
+         -decimal type and floats make the "same details" equality check 
+         -unreliable). Why: user (covers 3-decimal currencies; silent rou
+         -nding would change what the supplier sent). Rejected: rounding;
+         - REAL storage. Tests: `Ingest_PriceWithMoreThan3Decimals_Return
+         -s400`, `Ingest_PriceWith3Decimals_RoundTripsExactly`.          
+      26 +- **Price precision**: up to 3 decimal places. More than 3 deci
+         +mals is rejected with `400` ProblemDetails, never rounded. Stor
+         +ed as integer thousandths (C# `decimal` in code; SQLite has no 
+         +decimal type and floats make the "same details" equality check 
+         +unreliable). Why: user (covers 3-decimal currencies; silent rou
+         +nding would change what the supplier sent). Rejected: rounding;
+         + REAL storage. Tests: `Ingest_PriceWithMoreThan3Decimals_Return
+         +s400`, `Ingest_PriceWith3Decimals_RoundTripsExactly`, `Ingest_P
+         +riceWrittenAs400_400Point0_400Point00_IsSamePrice` (sends the r
+         +aw JSON numbers `400`, `400.0` and `400.00` with otherwise iden
+         +tical fields and the same `updatedAtUtc`: first is `created`, t
+         +he other two are `unchanged`, `unchanged` counter = 2, one row,
+         + stored price 400000 thousandths). Trailing zeros do not count 
+         +as extra decimals.                                             
+      27  - **Rate limit boundary tests**: the 101st request within the w
+          indow gets `429`; the window is exactly 60 seconds, tested with
+           a fake clock (`TimeProvider`). Why: user. Tests: `Ingest_101st
+          RequestWithin60s_Returns429`, `Ingest_RequestJustBefore60sBound
+          ary_StillThrottled`, `Ingest_RequestAfter60sBoundary_Passes`. A
+           request expires at exactly 60.000s (counts only while age < 60
+          s), so a request arriving exactly 60.000s after the oldest coun
+          ted one passes, and a client that waits `Retry-After` seconds g
+          ets through. Rejected: counting until strictly older than 60s (
+          a client waiting exactly `Retry-After` would still be throttled
+          ). Test: `Ingest_RequestAtExactly60sBoundary_Passes`.
+      28  - **Clock**: the limiter uses an injected `System.TimeProvider`
+           (`TimeProvider.System` in production, `FakeTimeProvider` in te
+          sts). Why: user confirmed; exact-boundary tests need a controll
+          able clock, with no sleeps. Rejected: real clock with sleeps; c
+          ustom `IClock`.
+      29  - **Retry-After**: seconds until the oldest counted request lea
+          ves the window, rounded up, with a minimum of 1. Why: user: nev
+          er send `Retry-After: 0`. Test: `Ingest_Throttled_RetryAfterIsA
+          tLeast1Second`.
+
+⏺ I added it to the price entry in NOTES.md as
+  Ingest_PriceWrittenAs400_400Point0_400Point00_IsSamePrice. The test sends
+  three raw JSON bodies with 400, 400.0 and 400.00 as the price. Everything
+  else, including updatedAtUtc, is identical.
+
+  It asserts:
+  - The first request returns created.
+  - The other two return 200 unchanged.
+  - The unchanged counter is 2.
+  - There is one row, with the price stored as 400000 thousandths.
+
+  I wrote it as a raw-JSON test on purpose. If the request is bound to a decimal
+  first, the difference between 400 and 400.00 can disappear before the test
+  sees it. The raw version checks the whole path.
+
+  The same note says trailing zeros don't count as extra decimals, so 400.000 is
+  valid and 400.0001 is rejected.
+
+✻ Sautéed for 8s · done 2:45 PM

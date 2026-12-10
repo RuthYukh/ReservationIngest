@@ -1,0 +1,147 @@
+ ▐▛███▛█   Claude Code v2.1.341
+▝▜██████▀  Sonnet 5.5 · API Usage Billing
+ ▝▝   ▝▝   ~/src/ReservationIngest
+
+
+❯ /clear                                                                        
+
+❯ run phase 0 in PLAN.md                                                        
+
+  Read 1 file, listed 1 directory, ran 1 shell command (ctrl+o to expand)
+
+⏺ Update(NOTES.md)
+  ⎿  Added 9 lines
+      27  - **Rate limit boundary tests**: the 101st request within the w
+          indow gets `429`; the window is exactly 60 seconds, tested with
+           a fake clock (`TimeProvider`). Why: user. Tests: `Ingest_101st
+          RequestWithin60s_Returns429`, `Ingest_RequestJustBefore60sBound
+          ary_StillThrottled`, `Ingest_RequestAfter60sBoundary_Passes`. A
+           request expires at exactly 60.000s (counts only while age < 60
+          s), so a request arriving exactly 60.000s after the oldest coun
+          ted one passes, and a client that waits `Retry-After` seconds g
+          ets through. Rejected: counting until strictly older than 60s (
+          a client waiting exactly `Retry-After` would still be throttled
+          ). Test: `Ingest_RequestAtExactly60sBoundary_Passes`.
+      28  - **Clock**: the limiter uses an injected `System.TimeProvider`
+           (`TimeProvider.System` in production, `FakeTimeProvider` in te
+          sts). Why: user confirmed; exact-boundary tests need a controll
+          able clock, with no sleeps. Rejected: real clock with sleeps; c
+          ustom `IClock`.
+      29  - **Retry-After**: seconds until the oldest counted request lea
+          ves the window, rounded up, with a minimum of 1. Why: user: nev
+          er send `Retry-After: 0`. Test: `Ingest_Throttled_RetryAfterIsA
+          tLeast1Second`.
+      30 +- **Wrong-typed field (N1)**: body is valid JSON with a well-fo
+         +rmed `supplierId`, but another field can't be parsed (e.g. `pri
+         +ce` is a string). It is throttle-counted, returns `400` Problem
+         +Details and increments `invalid`.                              
+      31 +- **Id matching (N2)**: `supplierId` and `reservationId` are co
+         +mpared exactly: case-sensitive, untrimmed. Blank or whitespace-
+         +only ids are invalid.                                          
+      32 +- **Date offsets (N3)**: only `Z` or `+00:00` is accepted. Any 
+         +other offset, or no offset, returns `400`.                     
+      33 +- **Stats shape (N4)**: `{ supplierId, ingested, throttled, bre
+         +akdown: { created, updated, unchanged, stale, conflict, invalid
+         + } }`, where `ingested = created + updated`.                   
+      34 +- **Test database**: each test gets its own temp SQLite file, d
+         +eleted afterwards. In-memory SQLite is awkward with several con
+         +nections, and parallel tests need real write-lock contention.  
+      35 +- **Timestamps storage**: fixed-width ISO-8601 UTC text (e.g. `
+         +2026-07-01T10:15:00.0000000Z`), so comparison is exact.        
+      36 +- **Throttle placement**: the endpoint handler reads the raw bo
+         +dy, extracts `supplierId`, throttles, then parses and validates
+         +. No middleware (it would need request buffering for no benefit
+         +).                                                             
+      37 +- **Schema creation**: at startup with `CREATE TABLE IF NOT EXI
+         +STS`, no migrations tool.                                      
+      38 +- **DB path**: from config (`ConnectionStrings:Default`); tests
+         + override it.                                                  
+      39 
+      40  ## Where I disagreed with Claude
+      41 
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Update(PLAN.md)
+  ⎿  Added 1 line, removed 1 line
+      3  Source of truth for decisions: `NOTES.md` (D# below = Nth bullet
+          under "Decisions", 1-based, in file order) and `SPEC.md`.
+      4  Scaffold at start: empty .NET 8 solution, `src/ReservationIngest
+         .Api`, `tests/ReservationIngest.Tests` (xunit 2.5.3).
+      5 
+      6 -Each phase ends with `dotnet build` and `dotnet test` green. Run
+        - one phase at a time on request. Status: none started.          
+      6 +Each phase ends with `dotnet build` and `dotnet test` green. Run
+        + one phase at a time on request. Status: Phase 0 done.          
+      7 
+      8  ## New decisions (to be recorded in NOTES.md in Phase 0)
+      9 
+
+⏺ Phase 0 is done. dotnet build is clean (0 warnings, 0 errors) and dotnet test
+  passes 1 of 1.
+
+  - NOTES.md: I added N1–N4 and the five implementation choices (test DB,
+    timestamp format, throttle placement, schema creation, DB path) to the
+    Decisions section.
+  - Program.cs: I removed the placeholder MapGet("/") and added public partial 
+    class Program { }. I deleted UnitTest1.cs.
+  - Packages:
+    - Api: Microsoft.Data.Sqlite 8.0.34 and Dapper 2.1.100.
+    - Tests: Microsoft.AspNetCore.Mvc.Testing 8.0.34 and
+      Microsoft.Extensions.TimeProvider.Testing 11.1.0.
+  - TestApiFactory: It gives each test its own temp SQLite file and a
+    FakeTimeProvider starting at 2026-07-01 10:00Z. It sets
+    ConnectionStrings:Default to that file and swaps in the fake clock. It
+    deletes the DB, -wal and -shm files on dispose.
+  - IngestClientExtensions: It has PostRawJsonAsync, ValidBody(...) and
+    StatsPath. ValidBody writes price verbatim, so tests can send 400, 400.0 or
+    400.00. Passing null for a field omits it.
+  - SmokeTests: One test checks that the factory boots.
+  - TimeProvider.Testing version: NuGet resolved it to 11.1.0, not an 8.x
+    version. It builds and runs fine on net8.0. If you want it matched to the
+    rest of the stack, I can pin it to 8.x.
+  - Smoke test coverage: The app has no endpoints or DB wiring yet, so the smoke
+    test only checks that the host starts. The factory's config and clock
+    overrides get exercised from Phase 1 on.
+
+  I also changed the PLAN.md status line to "Phase 0 done." Nothing is
+  committed.
+
+✻ Cooked for 45s · done 4:07 PM
+
+❯ why are there 'Using directive is not required by the code and can be safely  
+  removed'? needed for later?                                                   
+
+⏺ The warning is almost certainly using System.Net.Http.Json; in
+  IngestClientExtensions.cs. I added it speculatively and nothing in that file
+  uses it. It isn't needed later either. If a later test calls
+  ReadFromJsonAsync, that test file will need its own using. I'll remove it.
+
+⏺ Update(tests/ReservationIngest.Tests/Infrastructure/IngestClientExtensions.cs)
+  ⎿  Removed 1 line
+      1  using System.Globalization;
+      2 -using System.Net.Http.Json;                                     
+      2  using System.Text;
+      3 
+      4  namespace ReservationIngest.Tests.Infrastructure;
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ I removed the unused using System.Net.Http.Json; from
+  IngestClientExtensions.cs, and the build is still clean.
+
+  If your IDE still shows the hint on another file, tell me which one. I checked
+  the other usings in the Phase 0 files and each one is used.
+
+✻ Brewed for 9s · done 4:09 PM
+
+❯ commit this                                                                   
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ I committed Phase 0 as 5ba3fcc. It includes PLAN.md, which was untracked
+  before.
+
+  I left grill_session.txt and plan_conversation.txt uncommitted. I didn't push.
+
+✻ Cogitated for 5s · done 4:10 PM

@@ -1,0 +1,297 @@
+ ▐▛███▛█   Claude Code v2.1.341
+▝▜██████▀  Sonnet 5.5 · API Usage Billing
+ ▝▝   ▝▝   ~/src/ReservationIngest
+
+
+❯ /clear                                                                        
+
+❯ look in NOTES.md and SPEC.md. if something is not clear - ask and do not      
+  assume.                                                                       
+  create a plan to build the code in phases. wait for me to approve before      
+  running. in each phase tell what files youll create, packaches, tests.        
+  explain what decisions it covers                                              
+
+  Read 2 files, ran 2 shell commands (ctrl+o to expand)
+
+⏺ I've read both files. Before I write the plan, four things aren't covered by
+  the decisions in NOTES.md.
+
+⏺ Answered Claude's questions:
+  ⎿  · A body is valid JSON and has a well-formed supplierId, but another field 
+     has the wrong type or can't be parsed (e.g. price is "abc", checkIn is not 
+     a date). NOTES.md only covers unparsable JSON and a missing supplierId. How
+     should it be handled? → Same as validation failure (Recommended)
+     · How should supplierId and reservationId be compared? This affects the 
+     composite key, the rate-limit key and the stats lookup. → Exact, 
+     case-sensitive, no trimming (Recommended)
+     · NOTES.md says dates are UTC. What should happen if checkIn, checkOut or 
+     updatedAtUtc arrives with a non-UTC offset such as 
+     2026-08-01T00:00:00+02:00, or with no offset at all? → Reject with 400 
+     (Recommended)
+     · What should the GET /api/reservations/stats/{supplierId} response look 
+     like? The spec only says ingested vs throttled, and NOTES.md lists the 
+     counters. → Headline plus breakdown
+
+⏺ Build plan: ReservationIngest
+
+  Nothing is built yet. The scaffold is an empty .NET 8 solution with
+  src/ReservationIngest.Api and tests/ReservationIngest.Tests, using xunit
+  2.5.3. NOTES.md decisions are cited as [D#], numbered in file order, 1 to 29
+  (D1 is the first bullet, reservation identity).
+
+  New decisions from your answers
+
+  I'll add these to NOTES.md in Phase 0.
+
+  - N1, wrong-typed field: the body is valid JSON with a well-formed supplierId,
+    but another field can't be parsed. It is throttle-counted, returns 400
+    ProblemDetails and increments invalid.
+  - N2, id matching: ids are matched exactly, case-sensitive and untrimmed. A
+    blank or whitespace-only id is invalid.
+  - N3, date offsets: only Z or +00:00 is accepted. Any other offset, or no
+    offset, returns 400.
+  - N4, stats shape: { supplierId, ingested, throttled, breakdown: { created, 
+    updated, unchanged, stale, conflict, invalid } }.
+
+  Implementation choices I'll make unless you object
+
+  These aren't in NOTES.md. I'd record them there too.
+
+  - Test database: each test gets its own temp SQLite file, deleted afterwards.
+    In-memory SQLite is awkward with several connections, and the parallel tests
+    need real write-lock contention.
+  - Timestamps: stored as ISO-8601 UTC text, for example
+    2026-07-01T10:15:00.0000000Z. The format is fixed-width, so comparison is
+    exact.
+  - Throttle placement: the endpoint handler reads the raw body, extracts
+    supplierId, throttles, then parses and validates. A middleware would need
+    request buffering for no benefit.
+  - Schema creation: done at startup with CREATE TABLE IF NOT EXISTS, no
+    migrations tool.
+  - DB path: comes from config (ConnectionStrings:Default), and tests override
+    it.
+
+  ---
+
+  Phase 0: Housekeeping and test infrastructure
+
+  Covers: N1–N4 and the choices above.
+
+  - Files:
+    - Edit NOTES.md.
+    - Delete tests/.../UnitTest1.cs and the placeholder MapGet("/").
+    - Create tests/ReservationIngest.Tests/Infrastructure/TestApiFactory.cs.
+      This is a WebApplicationFactory<Program> with a temp DB file and
+      FakeTimeProvider injection.
+    - Create Infrastructure/IngestClientExtensions.cs with helpers to post raw
+      JSON and build valid bodies.
+    - Add public partial class Program {} to Program.cs.
+  - Packages:
+    - Api: Microsoft.Data.Sqlite, Dapper.
+    - Tests: Microsoft.AspNetCore.Mvc.Testing (8.x),
+      Microsoft.Extensions.TimeProvider.Testing.
+  - Tests: one smoke test, that the factory boots.
+
+  Phase 1: Data layer and schema
+
+  Covers: D1 identity, D2 SQLite and Dapper, D19 stats in the DB, D24
+  transaction mechanics, D26 price storage.
+
+  - Files in src/ReservationIngest.Api/Data/:
+    - Db.cs / IDbConnectionFactory.cs, a connection factory with WAL mode and a
+      busy timeout.
+    - SchemaInitializer.cs.
+    - Tables:
+      - Reservations has a primary key on (SupplierId, ReservationId). Price is
+        stored as integer thousandths and timestamps as UTC text.
+      - SupplierStats has one row per supplier with a column per counter.
+    - ReservationRepository.cs, which has the insert-on-conflict-do-nothing,
+      select and update operations.
+    - StatsRepository.cs, which has the increment-on-conflict-update and read
+      operations.
+    - PriceConverter.cs, a decimal ↔ thousandths mapping that rejects more than
+      3 decimals.
+  - Tests (repository level):
+    - Composite-key identity: the same reservationId under two suppliers gives
+      two rows.
+    - Ingest_PriceWith3Decimals_RoundTripsExactly (D26), at the converter level
+      for now.
+    - Counter increment creates the row on first use.
+
+  Phase 2: Models and validation
+
+  Covers: D16 validation, D26 more than 3 decimals gives 400, N1, N2, N3, D20
+  blank id on stats.
+
+  - Files:
+    - Models/IngestRequest.cs.
+    - Models/IngestResponse.cs, with the status enum and storedUpdatedAtUtc.
+    - Models/StatsResponse.cs, in the N4 shape.
+    - Validation/IngestRequestValidator.cs, a hand-written validator that
+      returns a list of errors, with no FluentValidation.
+    - Validation/RequestParser.cs. It reads the raw JSON, extracts supplierId
+      and parses the fields strictly. Price is read as raw decimal so 400, 400.0
+      and 400.00 compare equal, and date offsets are checked.
+  - Tests (unit):
+    - One per rule: BlankSupplierId, BlankReservationId, BlankRoomId,
+      CheckOutNotAfterCheckIn, NegativePrice, MissingUpdatedAtUtc.
+    - PastCheckIn_IsAccepted.
+    - PriceWithMoreThan3Decimals.
+    - Non-UTC offset and offset-less dates.
+    - Wrong-typed fields.
+    - Whitespace ids are not trimmed.
+
+  Phase 3: Ingest service (dedup and update logic)
+
+  Covers: D10–D13 out-of-order, equal timestamp, stale and the response
+  contract; D21 concurrent identical requests; D23 "same details"; D24
+  transaction; D18 counters.
+
+  - Files:
+    - Services/IngestService.cs. It runs BEGIN IMMEDIATE and then the insert. If
+      the insert didn't create a row, it reads the stored row and decides
+      unchanged / stale / conflict / updated. It then increments the matching
+      counter and commits, rolling back on an exception.
+    - Services/IngestOutcome.cs.
+  - Tests (service level, against real SQLite):
+    - Ingest_New_…Created.
+    - Ingest_Updated_….
+    - Ingest_Identical_…Unchanged.
+    - Ingest_OlderTimestamp_Returns200StaleAndKeepsNewer, the 10:00 / 10:10 /
+      10:05 scenario.
+    - Ingest_SameTimestampDifferentDetails_Returns409AndKeepsFirst.
+    - Ingest_NewerTimestampSameBusinessFields_…AdvancesTimestamp.
+    - Ingest_IdenticalIncludingTimestamp_…Unchanged.
+    - Ingest_PriceWrittenAs400_400Point0_400Point00_IsSamePrice.
+    - Ingest_Created_IncrementsCreatedAtomicallyWithUpsert, using a fault
+      injected to prove rollback.
+    - Sign-off blocker:
+      Ingest_NIdenticalParallelRequests_OneCreatedRestUnchanged. It checks 1
+      created, N-1 unchanged, 1 row and the stats.
+
+  Phase 4: Rate limiter
+
+  Covers: D3 in-memory, D4 rejected requests don't count, D22 concurrency, D27
+  boundaries, D28 TimeProvider, D29 Retry-After.
+
+  - Files:
+    - RateLimiting/SupplierRateLimiter.cs. It keeps a per-supplier queue of
+      timestamps under a per-supplier lock. Under the lock it prunes entries
+      aged 60s or more, rejects at 100 or more, and otherwise records the
+      request.
+    - RateLimiting/RateLimitResult.cs, which carries Retry-After as seconds
+      rounded up with a minimum of 1.
+    - Registered as a singleton that takes TimeProvider.
+  - Tests (unit, with FakeTimeProvider):
+    - Ingest_101stRequestWithin60s_Returns429.
+    - Ingest_RequestJustBefore60sBoundary_StillThrottled.
+    - Ingest_RequestAtExactly60sBoundary_Passes.
+    - Ingest_RequestAfter60sBoundary_Passes.
+    - Ingest_Throttled_RetryAfterIsAtLeast1Second.
+    - Rejected requests don't consume quota.
+    - Suppliers are isolated from each other.
+    - Sign-off blocker:
+      Ingest_150ParallelRequestsFromOneSupplier_Exactly100PassAnd50Throttled.
+
+  Phase 5: HTTP endpoints and error handling
+
+  Covers: D14 rejections as ProblemDetails, D17 pipeline order, D19 throttled
+  and invalid writes, D20 stats endpoint, D25 500 handling, D13 status codes.
+
+  - Files:
+    - Endpoints/ReservationEndpoints.cs:
+      - POST /api/reservations/ingest does throttle, validate, upsert.
+      - GET /api/reservations/stats/{supplierId}.
+    - Infrastructure/ExceptionHandling.cs, a global handler that returns a
+      ProblemDetails 500 with no stack trace.
+    - Edit Program.cs for DI wiring.
+  - Tests (HTTP, via WebApplicationFactory):
+    - Ingest_New_Returns201Created, Ingest_Updated_Returns200Updated,
+      Ingest_Identical_Returns200Unchanged,
+      Ingest_OlderTimestamp_Returns200StaleAndKeepsNewer,
+      Ingest_SameTimestampDifferentDetails_Returns409AndKeepsFirst.
+    - Ingest_Throttled_Returns429WithRetryAfterAndProblemDetails.
+    - Ingest_InvalidBody_Returns400ProblemDetails.
+    - Ingest_MalformedBodyWithoutSupplierId_Returns400AndIsNotThrottled.
+    - Ingest_InvalidBodiesWithValidSupplier_CountTowardQuota.
+    - Ingest_Throttled_IncrementsThrottledInDb.
+    - Stats_SurviveNewLimiterInstance.
+    - Stats_UnknownSupplier_Returns200WithAllZeros.
+    - Stats_BlankSupplierId_Returns400.
+    - Ingest_UnexpectedException_Returns500ProblemDetailsAndRollsBack.
+    - Stats after a mixed sequence, checking that ingested = created + updated.
+    - The re-run of the two parallel blockers through the real HTTP stack.
+
+  Phase 6: Wrap-up
+
+  - Files:
+    - README.md: how to run and test, the endpoint contract, and a short summary
+      of decisions.
+    - Final pass on NOTES.md.
+  - Run the full test suite, and run the app once with curl against the
+    endpoints.
+
+  ---
+
+  Each phase ends with dotnet build and dotnet test green. I'd commit per phase
+  if you want that. Say if you'd rather I don't.
+
+  Approve this plan, or tell me what to change, and I'll start with Phase 0.
+
+✻ Brewed for 45s · done 3:32 PM
+
+❯ create a PLAN.md with the plan so i can ask you to run phases from there.     
+
+⏺ Write(PLAN.md)
+  ⎿  Wrote 162 lines to PLAN.md
+       1 # Build plan: ReservationIngest
+       2 
+       3 Source of truth for decisions: `NOTES.md` (D# below = Nth bullet
+          under "Decisions", 1-based, in file order) and `SPEC.md`.
+       4 Scaffold at start: empty .NET 8 solution, `src/ReservationIngest
+         .Api`, `tests/ReservationIngest.Tests` (xunit 2.5.3).
+       5 
+       6 Each phase ends with `dotnet build` and `dotnet test` green. Run
+          one phase at a time on request. Status: none started.
+       7 
+     … +155 lines (ctrl+o to expand)
+
+⏺ I created PLAN.md in the repo root. It has the new decisions N1–N4, the
+  implementation choices, and Phases 0–6. Each phase lists its files, packages,
+  tests and the decisions it covers.
+
+  Tell me which phase to run, for example "run Phase 0". I won't start any phase
+  until you say so.
+
+✻ Worked for 21s · done 3:37 PM
+
+❯ 1. the temp doc file will allow multiple connections for the required test,   
+  right?                                                                        
+  2. there are no shared connections then, each db operation is its own         
+  connection right?                                                             
+
+⏺ 1. Yes. A file-backed SQLite DB supports many connections at once, which the
+  parallel tests need. In-memory SQLite doesn't do that well, which is why the
+  plan uses a temp file. Two things make the contention safe:
+  - WAL mode: readers don't block the writer. I'd set it once in
+    SchemaInitializer, since it persists in the file.
+  - Write lock: BEGIN IMMEDIATE takes the write lock up front. Concurrent
+    writers queue behind it and wait on the busy timeout instead of failing with
+    SQLITE_BUSY. I'd set that timeout explicitly rather than rely on the
+    default.
+
+  2. Not quite: it's one connection per unit of work, not per DB operation.
+  PLAN.md doesn't say this yet.
+  - Ingest: one connection and one transaction per request. The insert, the
+    select, the update and the counter increment must all run on that same
+    connection, or they wouldn't be atomic. The repositories take the connection
+    and transaction as parameters instead of opening their own.
+  - Separate writes: the throttled and invalid counter increments, and GET 
+    /stats, each open their own short-lived connection.
+  - No sharing between requests: nothing is held in a field or a singleton.
+    Under the hood Microsoft.Data.Sqlite pools native handles, but that is
+    invisible to us. Each request logically gets its own connection.
+
+  I can add this wiring to Phases 1 and 3 in PLAN.md if you want.
+
+✻ Brewed for 8s · done 4:03 PM
