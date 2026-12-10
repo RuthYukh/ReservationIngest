@@ -27,6 +27,15 @@
 - **Rate limit boundary tests**: the 101st request within the window gets `429`; the window is exactly 60 seconds, tested with a fake clock (`TimeProvider`). Why: user. Tests: `Ingest_101stRequestWithin60s_Returns429`, `Ingest_RequestJustBefore60sBoundary_StillThrottled`, `Ingest_RequestAfter60sBoundary_Passes`. A request expires at exactly 60.000s (counts only while age < 60s), so a request arriving exactly 60.000s after the oldest counted one passes, and a client that waits `Retry-After` seconds gets through. Rejected: counting until strictly older than 60s (a client waiting exactly `Retry-After` would still be throttled). Test: `Ingest_RequestAtExactly60sBoundary_Passes`.
 - **Clock**: the limiter uses an injected `System.TimeProvider` (`TimeProvider.System` in production, `FakeTimeProvider` in tests). Why: user confirmed; exact-boundary tests need a controllable clock, with no sleeps. Rejected: real clock with sleeps; custom `IClock`.
 - **Retry-After**: seconds until the oldest counted request leaves the window, rounded up, with a minimum of 1. Why: user: never send `Retry-After: 0`. Test: `Ingest_Throttled_RetryAfterIsAtLeast1Second`.
+- **Wrong-typed field (N1)**: body is valid JSON with a well-formed `supplierId`, but another field can't be parsed (e.g. `price` is a string). It is throttle-counted, returns `400` ProblemDetails and increments `invalid`.
+- **Id matching (N2)**: `supplierId` and `reservationId` are compared exactly: case-sensitive, untrimmed. Blank or whitespace-only ids are invalid.
+- **Date offsets (N3)**: only `Z` or `+00:00` is accepted. Any other offset, or no offset, returns `400`.
+- **Stats shape (N4)**: `{ supplierId, ingested, throttled, breakdown: { created, updated, unchanged, stale, conflict, invalid } }`, where `ingested = created + updated`.
+- **Test database**: each test gets its own temp SQLite file, deleted afterwards. In-memory SQLite is awkward with several connections, and parallel tests need real write-lock contention.
+- **Timestamps storage**: fixed-width ISO-8601 UTC text (e.g. `2026-07-01T10:15:00.0000000Z`), so comparison is exact.
+- **Throttle placement**: the endpoint handler reads the raw body, extracts `supplierId`, throttles, then parses and validates. No middleware (it would need request buffering for no benefit).
+- **Schema creation**: at startup with `CREATE TABLE IF NOT EXISTS`, no migrations tool.
+- **DB path**: from config (`ConnectionStrings:Default`); tests override it.
 
 ## Where I disagreed with Claude
 
