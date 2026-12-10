@@ -8,10 +8,10 @@ public enum StatsCounter { Created, Updated, Unchanged, Stale, Conflict, Invalid
 public sealed record SupplierStatsRow(
     string SupplierId, long Created, long Updated, long Unchanged, long Stale, long Conflict, long Invalid, long Throttled);
 
-public sealed class StatsRepository
+public class StatsRepository
 {
     /// <summary>Adds 1 to the counter, creating the supplier's row on first use.</summary>
-    public async Task IncrementAsync(DbConnection conn, DbTransaction? tx, string supplierId, StatsCounter counter, CancellationToken ct = default)
+    public virtual async Task IncrementAsync(DbConnection conn, DbTransaction? tx, string supplierId, StatsCounter counter, CancellationToken ct = default)
     {
         // Column name comes from a closed enum switch, never from input.
         var column = counter switch
