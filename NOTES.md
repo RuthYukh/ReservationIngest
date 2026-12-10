@@ -50,6 +50,3 @@
 - Rate limit state is lost on restart and not shared across multiple instances.
 - Each `429` costs one DB write (throttled counter); a flood would hit SQLite's single-writer limit. Fix later by batching the throttled counter in memory and flushing periodically.
 - Requests with unparsable JSON or no `supplierId` in the body are not throttled; in production the supplierId would come from a header.
-- Phase 3 turned `StatsRepository` to non-sealed with a `virtual IncrementAsync` only so `FailingStatsRepository` can inject a fault in `Ingest_Created_IncrementsCreatedAtomicallyWithUpsert`. After the phases are done, revisit this.
-- `IDbConnectionFactory` / `DbConnectionFactory` is an interface-plus-factory with a single implementation. Revisit: either keep it as a deliberate test/DI seam, or drop the interface and inject the concrete class. Apply the same check to any other factory or interface that only has one implementer.
-- Monitor request rates per supplier and consider adjusting the rate limit (the fixed 100 requests per 60s), for example per-supplier limits driven by observed traffic. The limit is currently a single fixed value. 
