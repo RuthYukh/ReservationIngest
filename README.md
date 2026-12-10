@@ -6,6 +6,20 @@
 dotnet run --project src/ReservationIngest.Api
 ```
 
+Body for testing:
+
+```json
+{
+  "supplierId": "S1",
+  "reservationId": "R1",
+  "roomId": "101",
+  "checkIn": "2026-08-01T00:00:00Z",
+  "checkOut": "2026-08-03T00:00:00Z",
+  "price": 480.00,
+  "updatedAtUtc": "2026-07-02T10:15:00Z"
+}
+```
+
 Listens on `http://localhost:5276`. The SQLite DB path comes from `ConnectionStrings:Default`.
 
 ## Test
