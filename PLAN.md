@@ -3,7 +3,7 @@
 Source of truth for decisions: `NOTES.md` (D# below = Nth bullet under "Decisions", 1-based, in file order) and `SPEC.md`.
 Scaffold at start: empty .NET 8 solution, `src/ReservationIngest.Api`, `tests/ReservationIngest.Tests` (xunit 2.5.3).
 
-Each phase ends with `dotnet build` and `dotnet test` green. Run one phase at a time on request. Status: Phases 0-4 done.
+Each phase ends with `dotnet build` and `dotnet test` green. Run one phase at a time on request. Status: Phases 0-5 done.
 
 ## New decisions (to be recorded in NOTES.md in Phase 0)
 
